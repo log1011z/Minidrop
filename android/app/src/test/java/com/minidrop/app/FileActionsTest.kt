@@ -125,9 +125,14 @@ class FileActionsTest {
         assertEquals(Intent.ACTION_VIEW, shadowOf(app).nextStartedActivity.action)
     }
 
-    @Test fun downloadedImageOpensBuiltInPreviewAndReusesCache() = runBlocking {
+    @Test fun imageDownloadWaitsForNextTapBeforeOpeningBuiltInPreview() = runBlocking {
         val file = db.fileDao().getById(fileId)!!
         db.fileDao().upsert(file.copy(name = "photo.png", mime = "image/png"))
+        vm.openFile(fileId)
+        awaitAction()
+        assertNull(vm.imagePreview.value)
+        assertNull(shadowOf(app).nextStartedActivity)
+        assertEquals(FileStates.CACHED, db.fileDao().getById(fileId)?.state)
         vm.openFile(fileId)
         awaitAction()
         assertEquals("photo.png", vm.imagePreview.value?.name)

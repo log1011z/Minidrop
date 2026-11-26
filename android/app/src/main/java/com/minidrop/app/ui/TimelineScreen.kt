@@ -424,7 +424,7 @@ private fun MessageCard(
                                 com.minidrop.app.core.FileStates.CACHED -> if (isPreviewImage(f.name, f.mime)) "预览" else "打开"
                                 com.minidrop.app.core.FileStates.DOWNLOADING -> "…"
                                 com.minidrop.app.core.FileStates.FAILED -> "重试"
-                                else -> if (isPreviewImage(f.name, f.mime)) "预览" else "下载并打开"
+                                else -> if (isPreviewImage(f.name, f.mime)) "下载图片" else "下载并打开"
                             },
                         )
                     }

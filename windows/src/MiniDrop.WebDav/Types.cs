@@ -40,6 +40,8 @@ public sealed record WebDavOptions
     public required Func<string?> PasswordProvider { get; init; }
     public string UserAgent { get; init; } = "MiniDrop/1.0";
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(30);
+    // File uploads may take much longer than metadata requests. Only stop stalled transfers.
+    public TimeSpan UploadIdleTimeout { get; init; } = TimeSpan.FromMinutes(2);
 }
 
 /// <summary>分类到 error_code（PROTOCOL §4.1）。</summary>

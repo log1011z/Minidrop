@@ -145,7 +145,7 @@ public sealed class UploadPump(
 
     private async Task UploadJobAsync(MessageRow msg, IReadOnlyList<FileRow> files, JobRow job, CancellationToken ct)
     {
-        var client = dav();
+        using var client = dav();
 
         // ensure 月份目录（惰性 MKCOL；已存在/已创建都放行）
         var mk = await client.EnsureDirectoryAsync(RemotePaths.ItemsMonthDir(msg.RemoteMonth)).ConfigureAwait(false);
@@ -158,7 +158,9 @@ public sealed class UploadPump(
             return;
         }
 
-        long completed = job.BytesDone;
+        // Partial bytes from a previous failed PUT are not committed and will be sent again.
+        long completed = files.Where(f => f.State == FileStates.Uploaded).Sum(f => f.Size);
+        _jobs.SetProgress(job.MessageId, completed);
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -181,7 +183,7 @@ public sealed class UploadPump(
             _files.SetState(file.FileId, FileStates.Uploading);
             var throttled = new ProgressThrottle(job.MessageId, completed, _jobs);
             await using var stream = fi.Open(FileMode.Open, FileAccess.Read, FileShare.Read);
-            using var hashing = new HashingReadStream(stream, throttled);
+            using var hashing = new HashingReadStream(stream, null);
             var put = await client.PutAsync(RemotePaths.FilePath(file.FileId), hashing, file.Size,
                 "application/octet-stream", throttled, ct).ConfigureAwait(false);
 
@@ -228,7 +230,7 @@ public sealed class UploadPump(
             msg.DeviceName,
             DateTimeOffset.Parse(msg.CreatedAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal),
             msg.Text,
-            files.Select(f => new MessageJson.DraftFile(f.FileId, f.Name, f.Size, f.Mime, f.Sha256)).ToList());
+            _files.GetByMessage(msg.Id).Select(f => new MessageJson.DraftFile(f.FileId, f.Name, f.Size, f.Mime, f.Sha256)).ToList());
         var json = MessageJson.Serialize(draft);
 
         var putJson = await client.PutAsync(RemotePaths.MessagePath(msg.RemoteMonth, msg.Id), json, "application/json").ConfigureAwait(false);
@@ -360,8 +362,11 @@ public sealed class HashingReadStream : Stream
     public override long Length => _inner.Length;
     public override long Position { get => _position; set => throw new NotSupportedException(); }
 
-    // 注意：不 Dispose _hash —— HttpClient 发送完成后会 Dispose 请求内容流（即本流），
-    // 而 FlushHash() 在 PUT 返回后才调用，提前释放会抛 ObjectDisposedException。
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _hash.Dispose();
+        base.Dispose(disposing);
+    }
 }
 
 /// <summary>进度入库节流：每 250ms 或每 1 MiB 一次，满足任一即可。</summary>

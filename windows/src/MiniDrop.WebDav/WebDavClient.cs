@@ -28,6 +28,7 @@ public sealed class WebDavClient : IDisposable
 
     private readonly WebDavOptions _options;
     private readonly HttpClient _http;
+    private readonly HttpClient _uploadHttp;
     private readonly PropfindPager _pager = new();
 
     public RequestGate Gate { get; }
@@ -42,8 +43,10 @@ public sealed class WebDavClient : IDisposable
             // WebDAV 只连坚果云（国内直连必通），绕过系统代理，避免 VPN/代理接管导致连接失败
             UseProxy = false,
         };
-        _http = new HttpClient(handler) { Timeout = options.Timeout };
+        _http = new HttpClient(handler, disposeHandler: false) { Timeout = options.Timeout };
+        _uploadHttp = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(options.UserAgent);
+        _uploadHttp.DefaultRequestHeaders.UserAgent.ParseAdd(options.UserAgent);
     }
 
     /// <summary>
@@ -109,28 +112,45 @@ public sealed class WebDavClient : IDisposable
         return result;
     }
 
-    public Task<DavResult> PutAsync(string relativePath, byte[] content, string contentType) =>
-        PutAsync(relativePath, new MemoryStream(content), content.Length, contentType, progress: null, CancellationToken.None);
-
-    public async Task<DavResult> PutAsync(string relativePath, Stream content, long length, string contentType,
-        IProgress<long>? progress, CancellationToken ct) => await Gate.RunAsync(RequestKind.Put, async () =>
+    public async Task<DavResult> PutAsync(string relativePath, byte[] content, string contentType)
     {
+        using var stream = new MemoryStream(content);
+        return await PutCoreAsync(relativePath, stream, content.Length, contentType, null,
+            CancellationToken.None, fileUpload: false).ConfigureAwait(false);
+    }
+
+    public Task<DavResult> PutAsync(string relativePath, Stream content, long length, string contentType,
+        IProgress<long>? progress, CancellationToken ct) =>
+        PutCoreAsync(relativePath, content, length, contentType, progress, ct, fileUpload: true);
+
+    private async Task<DavResult> PutCoreAsync(string relativePath, Stream content, long length, string contentType,
+        IProgress<long>? progress, CancellationToken ct, bool fileUpload) => await Gate.RunAsync(RequestKind.Put, async () =>
+    {
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (fileUpload) idle.CancelAfter(_options.UploadIdleTimeout);
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Put, AbsoluteUri(relativePath));
             AddAuth(req);
-            var httpContent = new StreamContent(content, 64 * 1024);
+            HttpContent httpContent = fileUpload
+                ? new UploadContent(content, length, idle, _options.UploadIdleTimeout, progress)
+                : new StreamContent(content, 64 * 1024);
             httpContent.Headers.ContentType = new MediaTypeHeaderValue(contentType);
             httpContent.Headers.ContentLength = length;
             req.Content = httpContent;
             if (progress is not null)
                 req.Options.Set(new HttpRequestOptionsKey<IProgress<long>>("progress"), progress);
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var resp = await (fileUpload ? _uploadHttp : _http).SendAsync(req,
+                HttpCompletionOption.ResponseHeadersRead, fileUpload ? idle.Token : ct).ConfigureAwait(false);
             return Classify(resp, expectBody: false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException) when (fileUpload && idle.IsCancellationRequested)
+        {
+            return new DavResult(DavStatus.NetworkError, null, Detail: "upload stalled");
         }
         catch (Exception e) { return FromException(e); }
     }, ct).ConfigureAwait(false);
@@ -320,7 +340,11 @@ public sealed class WebDavClient : IDisposable
         return new DavResult(kind, null, Detail: detail);
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _uploadHttp.Dispose();
+    }
 }
 
 public enum RequestKind

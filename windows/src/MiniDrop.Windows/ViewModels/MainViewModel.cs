@@ -54,7 +54,9 @@ public partial class FileItemViewModel : ObservableObject
             FileStates.Downloading => "…",
             _ => "下载并打开",
         };
-        if (IsImage && row.State != FileStates.Downloading) ActionText = "预览";
+        if (IsImage && row.State != FileStates.Downloading)
+            ActionText = row.State == FileStates.Cached || row.SourcePath is { } source && File.Exists(source)
+                ? "预览" : row.State == FileStates.Failed ? "重试" : "下载图片";
         Busy = row.State == FileStates.Downloading;
         if (row.State != FileStates.Downloading)
             Progress = 0;
@@ -545,7 +547,8 @@ public partial class MainViewModel : ObservableObject
             if (fresh is not null)
                 file.RefreshState(fresh);
             StatusText = error ?? (step == DownloadService.DownloadStep.Completed ? "下载完成" : "");
-            if (step == DownloadService.DownloadStep.Completed) UseLocalFile(file, action);
+            if (step == DownloadService.DownloadStep.Completed && !(file.IsImage && action == "open"))
+                UseLocalFile(file, action);
         }
         finally
         {

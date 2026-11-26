@@ -129,7 +129,31 @@ internal static class ReliabilityChecks
         Wait(filesVm.RunFileActionAsync(fileVm, "open"));
         Check(actions.Count == 3 && !fileVm.Busy, "A failed download must not open a file or leave the action locked");
 
-        Console.WriteLine("Workflow checks passed: combined/attachment-only sends, retained drafts, send during refresh, removal, offline settings, download/open/copy/reveal.");
+        var imageId = Guid.NewGuid().ToString();
+        var imageMessageId = Ulid.New();
+        using var pngStream = new MemoryStream();
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null,
+            new byte[] { 0, 100, 200, 255 }, 4)));
+        encoder.Save(pngStream);
+        var png = pngStream.ToArray();
+        h.Server.PutFile($"/MiniDrop/files/{imageId}", png);
+        h.SeedRemoteMessage(UlidClock.MonthOf(imageMessageId), imageMessageId, "图片",
+            [new MessageJson.DraftFile(imageId, "photo.png", png.Length, "image/png", null)]);
+        Wait(h.Sync.RefreshAsync(CancellationToken.None));
+        filesVm.ReloadFromDb();
+        var imageVm = filesVm.Timeline.Single(m => m.Id == imageMessageId).Files.Single();
+        Check(imageVm.ActionText == "下载图片", "Remote image must offer download");
+        Wait(filesVm.RunFileActionAsync(imageVm, "open"));
+        Check(actions.Count == 3 && h.Files.Get(imageId)!.State == FileStates.Cached,
+            "Downloading an image must cache it without opening a viewer");
+        Wait(Task.Delay(150));
+        Check(imageVm.Thumbnail != null && imageVm.ActionText == "预览", "Downloaded image must show a thumbnail");
+        var imageGets = h.Server.CountRequests("GET /MiniDrop/files/");
+        Wait(filesVm.RunFileActionAsync(imageVm, "open"));
+        Check(actions.Count == 4 && actions[^1].Action == "open" && h.Server.CountRequests("GET /MiniDrop/files/") == imageGets,
+            "A second click must open the cached image without downloading again");
+        Console.WriteLine("Workflow checks passed, including download image -> inline thumbnail -> click to open.");
     }
 
     private static void Wait(Task task)

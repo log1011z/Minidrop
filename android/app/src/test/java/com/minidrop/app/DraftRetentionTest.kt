@@ -26,6 +26,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -113,6 +114,46 @@ class DraftRetentionTest {
         vm.onFilesPicked(listOf(uri))
         awaitIdle()
         return state<List<StagedFile>>("attachments").value.last()
+    }
+
+    @Test fun imageDownloadShowsThumbnailAndOnlyNextTapOpensPreview() = runBlocking {
+        ready.complete(Unit)
+        val source = File(app.cacheDir, "incoming.png")
+        val bitmap = android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+        source.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        val bytes = source.readBytes()
+        val result = app.send.enqueueFiles(listOf(StagedFile(source, "incoming.png")), null) as com.minidrop.app.sync.SendResult.Ok
+        val row = db.fileDao().getByMessage(result.messageId).single()
+        db.fileDao().upsert(row.copy(sourcePath = null, state = "remote"))
+        val client = com.minidrop.app.webdav.WebDavClient("https://test.invalid/MiniDrop/", "test", { "test" })
+        var requests = 0
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            requests++
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK")
+                .body(bytes.toResponseBody()).build()
+        }.build()
+        com.minidrop.app.webdav.WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.set(client, http)
+        MiniDropApp::class.java.getDeclaredField("download").apply { isAccessible = true }
+            .set(app, com.minidrop.app.sync.DownloadService(app, db, { client }))
+        suspend fun waitFileAction() {
+            withTimeout(5000) {
+                @Suppress("UNCHECKED_CAST")
+                val active = TimelineViewModel::class.java.getDeclaredField("activeFileActions")
+                    .apply { isAccessible = true }.get(vm) as MutableSet<String>
+                while (active.isNotEmpty()) delay(10)
+            }
+        }
+        vm.downloadFile(row.fileId)
+        waitFileAction()
+        assertNull(vm.imagePreview.value)
+        val downloaded = db.fileDao().getById(row.fileId)!!
+        assertEquals("cached", downloaded.state)
+        assertNotNull(com.minidrop.app.ui.PreviewImages.load(app, downloaded.cachePath!!, 512))
+        vm.openFile(row.fileId)
+        waitFileAction()
+        assertEquals(downloaded.cachePath, vm.imagePreview.value?.path)
+        assertEquals(1, requests)
     }
 
     @Test fun fileSelectionWaitsForSendAndIncludesCaption() = runBlocking {

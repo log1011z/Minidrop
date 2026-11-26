@@ -24,6 +24,7 @@ public sealed class FakeWebDavServer : IDisposable
     public string RootUrl { get; }
     public List<string> RequestLog { get; } = [];
     public int? ForcePageSize { get; set; }
+    public TimeSpan ResponseDelay { get; set; }
 
     public FakeWebDavServer()
     {
@@ -117,6 +118,7 @@ public sealed class FakeWebDavServer : IDisposable
         var path = Uri.UnescapeDataString(rawPath.Split('?')[0]);
         var query = rawPath.Contains('?') ? rawPath[(rawPath.IndexOf('?') + 1)..] : "";
         lock (RequestLog) RequestLog.Add($"{method} {path}");
+        if (ResponseDelay > TimeSpan.Zero) await Task.Delay(ResponseDelay, ct).ConfigureAwait(false);
 
         var injected = TakeInjection(method, path);
 

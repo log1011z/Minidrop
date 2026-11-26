@@ -54,6 +54,9 @@ public class UploadPumpTests : IDisposable
         Assert.True(fileIdx >= 0 && jsonIdx > fileIdx, "消息 JSON 必须最后发布");
 
         Assert.Null(_h.Jobs.Get(id));
+        var published = MessageJson.Parse(_h.Server.GetFile($"/MiniDrop/items/{UlidClock.MonthOf(id)}/{id}.json")!, id);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)).ToLowerInvariant(),
+            Assert.Single(published.Message!.Files).Sha256);
     }
 
     [Fact]
@@ -137,6 +140,23 @@ public class UploadPumpTests : IDisposable
 
         Assert.Null(_h.Jobs.Get(id)); // 重试成功
         Assert.Equal(2, _h.Server.CountRequests("PUT /MiniDrop/files/")); // uploaded 文件未重传
+    }
+
+    [Fact]
+    public async Task RetryingPartialUploadDoesNotAccumulateProgressFromEarlierAttempts()
+    {
+        var send = await _h.Send.EnqueueFilesAsync([_h.MakeTempFile("retry.zip", AppHarness.Bytes(1024 * 128))]);
+        var id = send.MessageId!;
+        _h.Jobs.SetProgress(id, 3 * 1024 * 128); // old clients accumulated bytes after each failed attempt
+        _h.Server.FailNext("PUT", 500, 1, "/MiniDrop/items/");
+        await _h.Pump.DrainAsync(CancellationToken.None);
+        var job = _h.Jobs.Get(id)!;
+        Assert.Equal(JobState.RetryWait, job.State);
+        Assert.Equal(job.BytesTotal, job.BytesDone);
+        _h.Jobs.SetState(id, JobState.RetryWait, job.Attempts, 0);
+        await _h.Pump.DrainAsync(CancellationToken.None);
+        Assert.Null(_h.Jobs.Get(id));
+        Assert.Equal(1, _h.Server.CountRequests("PUT /MiniDrop/files/"));
     }
 
     [Fact]

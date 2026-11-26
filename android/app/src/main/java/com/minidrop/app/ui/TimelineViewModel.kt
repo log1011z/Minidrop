@@ -228,7 +228,11 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (existing.state != FileStates.CACHED) {
                     when (val result = ctx.download.download(fileId)) {
-                        is com.minidrop.app.sync.DownloadService.Result.Ok -> status.value = "下载完成"
+                        is com.minidrop.app.sync.DownloadService.Result.Ok -> {
+                            status.value = "下载完成"
+                            // The updated cache row refreshes the inline thumbnail. Opening needs a new tap.
+                            if (!share && isPreviewImage(existing.name, existing.mime)) return@launch
+                        }
                         is com.minidrop.app.sync.DownloadService.Result.Fail -> {
                             result.text?.let { status.value = it }
                             return@launch
