@@ -6,8 +6,9 @@ namespace MiniDrop.Application;
 /// <summary>应用配置（§11.1）。密码等凭证由平台层提供，不落库。</summary>
 public sealed class AppOptions
 {
+    public const string DefaultDeviceName = "我的电脑";
     public Guid DeviceId { get; set; } = Guid.NewGuid();
-    public string DeviceName { get; set; } = Environment.MachineName is { Length: > 0 } m && m.Length <= 32 ? m : "Windows";
+    public string DeviceName { get; set; } = DefaultDeviceName;
     public string DownloadDir { get; set; } = "";
     public long MaxFileBytes { get; set; } = Limits.DefaultMaxFileBytes;
     public bool NotifyOnSendSuccess { get; set; } = true;

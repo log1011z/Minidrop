@@ -9,7 +9,7 @@ public sealed class AppSettings
     public string RootUrl { get; set; } = "https://dav.jianguoyun.com/dav/MiniDrop/";
     public string Account { get; set; } = "";
     public Guid DeviceId { get; set; } = Guid.NewGuid();
-    public string DeviceName { get; set; } = Environment.MachineName is { Length: > 0 } m && m.Length <= 32 ? m : "Windows";
+    public string DeviceName { get; set; } = MiniDrop.Application.AppOptions.DefaultDeviceName;
     public string DownloadDir { get; set; } = DefaultDownloadDir();
     public long MaxFileBytes { get; set; } = MiniDrop.Domain.Limits.DefaultMaxFileBytes;
     public string Theme { get; set; } = "System";

@@ -16,6 +16,8 @@ internal static class ReliabilityChecks
 {
     public static void Run()
     {
+        Check(new AppSettings().DeviceName == "我的电脑" && new AppOptions().DeviceName == "我的电脑",
+            "New profiles must use a generic display name instead of the computer name");
         using var h = new AppHarness();
         Services.Configure(h.Db, () => h.Options, h.Send, h.Sync, h.Maintenance, h.Delete, h.Download, h.Pump, h.Transfers);
         var now = DateTimeOffset.UtcNow;

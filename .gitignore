@@ -40,6 +40,9 @@ android/.cxx/
 *.apk
 *.aab
 *.keystore
+*.jks
+*.p12
+*.pfx
 
 # ===== M0 =====
 m0/**/m0-results*.md
