@@ -160,6 +160,53 @@ public class StorageTests : IDisposable
         Assert.True(_h.Messages.Exists(fresh));
     }
 
+    [Fact]
+    public void LocalSearch_FiltersBeforePaging_AndRemovesFavoritesWithMessage()
+    {
+        var old = Ulid.New();
+        var latest = Ulid.New();
+        _h.Messages.Insert(null, Row(old, "2026-02-01") with { Text = "备忘 Quick", DeviceName = "随身手机" });
+        _h.Messages.Insert(null, Row(latest, "2026-02-02") with { Text = null });
+        foreach (var name in new[] { "会议_50%.PDF", "照片.JPG" })
+            _h.Files.Insert(null, new FileRow(Guid.NewGuid().ToString(), latest, name.EndsWith(".PDF") ? 0 : 1,
+                name, 42, null, null, Direction.In, null, null, null, FileStates.Remote));
+        _h.Messages.SetFavorite(old, true);
+        Assert.Equal(old, _h.Messages.TimelinePage(1, 0, query: "  quick ").Single().Message.Id);
+        Assert.Equal(old, _h.Messages.TimelinePage(1, 0, TimelineFilter.Text, "手机").Single().Message.Id);
+        Assert.Equal(latest, _h.Messages.TimelinePage(1, 0, TimelineFilter.Files, "_50%.pdf").Single().Message.Id);
+        Assert.Empty(_h.Messages.TimelinePage(2, 0, TimelineFilter.Images, "手机"));
+        Assert.Empty(_h.Messages.TimelinePage(2, 0, query: "会议_5%"));
+        Assert.Equal(latest, _h.Messages.TimelinePage(2, 0, TimelineFilter.Images).Single().Message.Id);
+        Assert.True(_h.Messages.TimelinePage(1, 0, TimelineFilter.Favorites).Single().IsFavorite);
+        _h.Messages.Delete(null, old);
+        _h.Messages.Insert(null, Row(old, "2026-02-01"));
+        Assert.Empty(_h.Messages.TimelinePage(1, 0, TimelineFilter.Favorites));
+    }
+
+    [Fact]
+    public void Recovery_ReleasesInterruptedDownloads_AndPreservesUnrelatedPartialFiles()
+    {
+        var id = Ulid.New();
+        var fileId = Guid.NewGuid().ToString();
+        _h.Messages.Insert(null, Row(id, JobDao.Now()));
+        _h.Files.Insert(null, new FileRow(fileId, id, 0, "a.pdf", 30, null, null, Direction.In,
+            null, null, null, FileStates.Downloading));
+        Directory.CreateDirectory(_h.Options.DownloadDir);
+        var owned = Path.Combine(_h.Options.DownloadDir, fileId + ".part");
+        var other = Path.Combine(_h.Options.DownloadDir, "other.part");
+        foreach (var path in new[] { owned, other })
+        {
+            File.WriteAllText(path, "partial");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-3));
+        }
+
+        _h.Recovery.Recover();
+        _h.Recovery.LocalCleanup(DateTimeOffset.UtcNow);
+        Assert.Equal(FileStates.Remote, _h.Files.Get(fileId)!.State);
+        Assert.False(File.Exists(owned));
+        Assert.True(File.Exists(other));
+    }
+
     private static MessageRow Row(string id, string createdAt) =>
         new(id, MonthFor(id), TestEnv.DeviceId, "Desktop", createdAt, "x", Direction.In, JobDao.Now());
 

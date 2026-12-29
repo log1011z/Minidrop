@@ -2,6 +2,13 @@ using System.Text;
 
 namespace MiniDrop.Domain;
 
+public static class FileTypes
+{
+    public static bool IsImage(string name, string? mime) =>
+        mime?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true ||
+        Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".webp" or ".tif" or ".tiff";
+}
+
 public enum Direction { In, Out }
 
 public enum JobState { Queued, Uploading, RetryWait, Failed }

@@ -108,16 +108,16 @@ public class DeleteAndMaintenanceTests : IDisposable
     [Fact]
     public async Task Maintenance_CleansExpiredItemsAndOrphanTombstones()
     {
-        // 过期消息（2025-08，处于维护回溯窗口内）+ 其文件；无墓碑（R−T 过期分支）
+        var expired = DateTimeOffset.UtcNow.AddDays(-120);
         var content = AppHarness.Bytes(8);
         var fileId = Guid.NewGuid().ToString("D");
         _h.Server.PutFile($"/MiniDrop/files/{fileId}", content);
-        var oldId = Ulid.NewAt(new DateTimeOffset(2025, 8, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds());
+        var oldId = Ulid.NewAt(expired.ToUnixTimeMilliseconds());
         var month = UlidClock.MonthOf(oldId);
         _h.Server.MkCol($"/MiniDrop/items/{month}/");
         _h.Server.PutFile($"/MiniDrop/items/{month}/{oldId}.json",
             MessageJson.Serialize(new MessageJson.Draft(oldId, TestEnv.DeviceId, "Old",
-                new DateTimeOffset(2025, 8, 1, 0, 0, 0, TimeSpan.Zero), "旧的",
+                expired, "旧的",
                 [new MessageJson.DraftFile(fileId, "old.bin", 8, null,
                     Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)).ToLowerInvariant())])));
 
@@ -129,16 +129,59 @@ public class DeleteAndMaintenanceTests : IDisposable
     }
 
     [Fact]
+    public async Task Maintenance_KeepsUnexpiredRecordsInBoundaryMonth()
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-UlidClock.RetentionDays);
+        var kept = Ulid.NewAt(cutoff.AddMinutes(5).ToUnixTimeMilliseconds());
+        var expired = Ulid.NewAt(cutoff.AddMinutes(-5).ToUnixTimeMilliseconds());
+        _h.SeedRemoteMessage(UlidClock.MonthOf(kept), kept);
+        _h.SeedRemoteMessage(UlidClock.MonthOf(expired), expired);
+
+        var outcome = await _h.Maintenance.MaintainAsync(_ct);
+
+        Assert.Equal(1, outcome.Processed);
+        Assert.True(_h.Server.Exists($"/MiniDrop/items/{UlidClock.MonthOf(kept)}/{kept}.json"));
+        Assert.False(_h.Server.Exists($"/MiniDrop/items/{UlidClock.MonthOf(expired)}/{expired}.json"));
+    }
+
+    [Theory]
+    [InlineData("DELETE")]
+    [InlineData("GET")]
+    public async Task Maintenance_FailedRequestIsRetryableAndDoesNotAdvanceTime(string method)
+    {
+        var oldId = Ulid.NewAt(DateTimeOffset.UtcNow.AddDays(-120).ToUnixTimeMilliseconds());
+        var month = UlidClock.MonthOf(oldId);
+        _h.SeedRemoteMessage(month, oldId);
+        var path = $"/MiniDrop/items/{month}/{oldId}.json";
+        _h.Server.FailNext(method, 503, 1, path);
+
+        var first = await _h.Maintenance.MaintainAsync(_ct);
+
+        Assert.Equal(0, first.Processed);
+        Assert.Equal(1, first.Failed);
+        Assert.True(_h.Server.Exists(path));
+        Assert.Null(_h.Meta.Get(MetaDao.LastRemoteMaintenanceAt));
+
+        var second = await _h.Maintenance.MaintainAsync(_ct);
+        Assert.Equal(1, second.Processed);
+        Assert.Equal(0, second.Failed);
+        Assert.False(_h.Server.Exists(path));
+        Assert.NotNull(_h.Meta.Get(MetaDao.LastRemoteMaintenanceAt));
+    }
+
+    [Fact]
     public async Task Maintenance_BoundedBy100PerRun()
     {
-        // 在 2025-10 放 150 条过期 item（维护回溯 12 个月内），单次最多处理 100 条
-        _h.Server.MkCol("/MiniDrop/items/2025-10/");
+        var expired = DateTimeOffset.UtcNow.AddDays(-120).Date.AddHours(12);
+        var at = new DateTimeOffset(expired, TimeSpan.Zero);
+        var month = at.ToString("yyyy-MM");
+        _h.Server.MkCol($"/MiniDrop/items/{month}/");
         for (var i = 0; i < 150; i++)
         {
-            var id = Ulid.NewAt(new DateTimeOffset(2025, 10, 2, 0, i % 24, 0, TimeSpan.Zero).ToUnixTimeMilliseconds());
-            _h.Server.PutFile($"/MiniDrop/items/2025-10/{id}.json",
+            var id = Ulid.NewAt(at.AddMilliseconds(i).ToUnixTimeMilliseconds());
+            _h.Server.PutFile($"/MiniDrop/items/{month}/{id}.json",
                 MessageJson.Serialize(new MessageJson.Draft(id, TestEnv.DeviceId, "Old",
-                    new DateTimeOffset(2025, 10, 2, 0, i % 24, 0, TimeSpan.Zero), $"旧{i}", null)));
+                    at.AddMilliseconds(i), $"旧{i}", null)));
         }
 
         var outcome = await _h.Maintenance.MaintainAsync(_ct);
@@ -165,6 +208,20 @@ public class DeleteAndMaintenanceTests : IDisposable
         Assert.True(result.Ok);
         Assert.False(_h.Messages.Exists(id));
         Assert.Null(_h.Jobs.Get(id));
+    }
+
+    [Fact]
+    public async Task LocalOnlyDelete_RefusesRemoteDeletionWhenUploadFinishedDuringConfirmation()
+    {
+        var send = await _h.Send.EnqueueTextAsync("上传已完成");
+        var id = send.MessageId!;
+        await _h.Pump.DrainAsync(_ct);
+        var requests = _h.Server.SnapshotRequests().Count;
+        var result = await _h.Delete.DeleteAsync(id, _ct, localOnly: true);
+        Assert.False(result.Ok);
+        Assert.True(_h.Messages.Exists(id));
+        Assert.Equal(requests, _h.Server.SnapshotRequests().Count);
+        Assert.NotNull(_h.Server.GetFile($"/MiniDrop/items/{UlidClock.MonthOf(id)}/{id}.json"));
     }
 
     [Fact]

@@ -9,6 +9,7 @@ public sealed class GlobalHotkey : IDisposable
     private const int WM_HOTKEY = 0x0312;
     private const uint MOD_CONTROL = 0x0002;
     private const uint MOD_SHIFT = 0x0004;
+    private const uint MOD_NOREPEAT = 0x4000;
     private const uint VK_D = 0x44;
 
     private readonly IntPtr _hwnd;
@@ -16,7 +17,7 @@ public sealed class GlobalHotkey : IDisposable
     public GlobalHotkey(IntPtr hwnd)
     {
         _hwnd = hwnd;
-        if (!RegisterHotKey(_hwnd, HotkeyId, MOD_CONTROL | MOD_SHIFT, VK_D))
+        if (!RegisterHotKey(_hwnd, HotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_D))
             throw new InvalidOperationException("热键注册失败（可能被占用）");
     }
 

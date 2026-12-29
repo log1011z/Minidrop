@@ -5,18 +5,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withPermit
-import okhttp3.Authenticator
 import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okhttp3.Route
-import org.xmlpull.v1.XmlPullParser
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -89,6 +88,7 @@ class WebDavClient(
         const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getlastmodified/><D:getcontentlength/></D:prop></D:propfind>"""
         const val SERVER_PAGE_SIZE = 750
+        private val transport = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).build()
 
         fun normalizeRootUrl(url: String): String {
             val t = url.trim()
@@ -98,15 +98,13 @@ class WebDavClient(
     }
 
     private val root = normalizeRootUrl(rootUrl)
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    private val http: OkHttpClient = transport.newBuilder()
         .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
-        // WebDAV 只连坚果云（国内直连必通），绕过系统代理，避免 VPN 接管导致连接失败
-        .proxy(java.net.Proxy.NO_PROXY)
         // 预授权：每个请求直接携带 Basic 凭据，避免 401 挑战重放
         .addInterceptor { chain ->
-            val credential = okhttp3.Credentials.basic(account, passwordProvider() ?: "")
+            val credential = Credentials.basic(account, passwordProvider() ?: "", Charsets.UTF_8)
             chain.proceed(chain.request().newBuilder().header("Authorization", credential).build())
         }
         .build()
@@ -123,16 +121,17 @@ class WebDavClient(
     /** 只读响应头做分类；不关闭响应（由调用方的 use 管理），调用方随后仍可读 body。 */
     private fun classify(response: Response): DavResult {
         val code = response.code
+        val retryAfter = response.header("Retry-After")?.let { value ->
+            value.toLongOrNull()?.takeIf { it >= 0 }?.let { TimeUnit.SECONDS.toMillis(it) }
+                ?: response.headers.getDate("Retry-After")?.let { (it.time - System.currentTimeMillis()).coerceAtLeast(0) }
+        }
         return when {
             code in intArrayOf(200, 201, 204, 207) -> DavResult(DavStatus.SUCCESS, code)
             code == 404 -> DavResult(DavStatus.NOT_FOUND, code)
-            code == 405 -> DavResult(DavStatus.ALREADY_EXISTS_OR_CREATED, code)
+            code == 405 && response.request.method == "MKCOL" -> DavResult(DavStatus.ALREADY_EXISTS_OR_CREATED, code)
             code == 401 || code == 403 -> DavResult(DavStatus.AUTH_ERROR, code)
             code == 507 -> DavResult(DavStatus.QUOTA_ERROR, code)
-            code == 429 || code == 503 -> DavResult(
-                DavStatus.RATE_LIMITED, code,
-                response.header("Retry-After")?.let { h -> h.toLongOrNull()?.let { s -> s * 1000 } },
-            )
+            code == 429 || (code == 503 && retryAfter != null) -> DavResult(DavStatus.RATE_LIMITED, code, retryAfter)
             code >= 500 -> DavResult(DavStatus.SERVER_ERROR, code)
             else -> DavResult(DavStatus.CLIENT_ERROR, code)
         }
@@ -246,63 +245,37 @@ class WebDavClient(
         }
 
     /** 流式下载到目标流（.part），带 SHA-256 计算与进度。 */
-    suspend fun getToFile(relativePath: String, target: java.io.File, onProgress: (Long) -> Unit): Pair<DavResult, String?> =
-        gate.run<Pair<DavResult, String?>>("GetFile", false) {
-            var sha: String? = null
-            val result = try {
-                val req = Request.Builder().url(absoluteUri(relativePath)).get().build()
-                http.newCall(req).execute().use { resp ->
-                    val classified = classify(resp)
-                    if (!classified.ok) return@run classified to null
+    /** 两种下载目录共用同一条流。取消协程时立即中断阻塞中的读取。 */
+    suspend fun getToStream(
+        relativePath: String,
+        destination: java.io.OutputStream,
+        onProgress: (Long) -> Unit,
+    ): Pair<DavResult, String?> = gate.run("GetFile", false) {
+        val request = Request.Builder().url(absoluteUri(relativePath)).get().build()
+        val call = http.newCall(request)
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(runCatching {
+                call.execute().use { response ->
+                    val status = classify(response)
+                    if (!status.ok) return@use status to null
                     val digest = java.security.MessageDigest.getInstance("SHA-256")
-                    resp.body?.byteStream()?.use { input ->
-                        target.outputStream().use { out ->
-                            val buf = ByteArray(64 * 1024)
-                            var total = 0L
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                digest.update(buf, 0, n)
-                                total += n
-                                onProgress(total)
-                            }
-                        }
+                    val buffer = ByteArray(64 * 1024)
+                    val input = response.body?.byteStream() ?: return@use DavResult(DavStatus.PROTOCOL_ERROR) to null
+                    var total = 0L
+                    while (continuation.isActive) {
+                        val n = input.read(buffer)
+                        if (n <= 0) break
+                        total += n
+                        onProgress(total)
+                        destination.write(buffer, 0, n)
+                        digest.update(buffer, 0, n)
                     }
-                    sha = digest.digest().joinToString("") { "%02x".format(it) }
-                    classified
+                    status to digest.digest().joinToString("") { "%02x".format(it) }
                 }
-            } catch (e: Exception) {
-                fromException(e)
-            }
-            result to sha
+            })
         }
-
-    /** 流式下载到调用方提供的输出流（SAF 文档），按块回调以便计算哈希。 */
-    suspend fun getToStream(relativePath: String, destination: java.io.OutputStream, onChunk: (ByteArray) -> Unit): DavResult =
-        gate.run("GetFile", false) {
-            try {
-                val req = Request.Builder().url(absoluteUri(relativePath)).get().build()
-                http.newCall(req).execute().use { resp ->
-                    val classified = classify(resp)
-                    if (!classified.ok) return@run classified
-                    resp.body?.byteStream()?.use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            destination.write(buf, 0, n)
-                            onChunk(buf.copyOf(n))
-                        }
-                    }
-                    classified
-                }
-            } catch (e: com.minidrop.app.core.DownloadSizeExceeded) {
-                throw e
-            } catch (e: Exception) {
-                fromException(e)
-            }
-        }
+    }
 
     suspend fun delete(relativePath: String): DavResult = gate.run("Delete", false) {
         try {
@@ -318,25 +291,29 @@ class WebDavClient(
     /** 分页 PROPFIND Depth:1；目录不存在按空集合；聚合全部页。 */
     suspend fun propfindDir(relativeDir: String): Pair<DavResult, List<DavItem>> {
         val items = ArrayList<DavItem>()
-        var next: String? = null
-        var first = true
-        var pages = 0
-        while (true) {
-            val (result, page) = propfindPage(relativeDir, next, first)
-            if (!result.ok) return result to emptyList()
-            first = false
-            pages++
+        var url = absoluteUri("$relativeDir/").toHttpUrl()
+        val visited = mutableSetOf<HttpUrl>()
+        while (visited.size < 64 && visited.add(url)) {
+            val (result, page) = propfindPage(url)
+            if (!result.ok) {
+                if (visited.size > 1 && result.status == DavStatus.NOT_FOUND) break
+                return result to emptyList()
+            }
             items.addAll(page.items)
-            next = PropfindPager.extractNextLink(page.nextLinkDescription)
-            if (next == null || pages >= 64) break
+            val next = page.nextLink
+                ?: return DavResult(DavStatus.SUCCESS, 207) to items
+            val target = url.resolve(next) ?: break
+            // 分页沿用当前账号，只跟随同源的下一页。
+            if (target.scheme != url.scheme || target.host != url.host || target.port != url.port ||
+                target.username.isNotEmpty() || target.password.isNotEmpty()) break
+            url = target
         }
-        return DavResult(DavStatus.SUCCESS, 207) to items
+        return DavResult(DavStatus.PROTOCOL_ERROR) to emptyList()
     }
 
-    private suspend fun propfindPage(relativeDir: String, nextUrl: String?, first: Boolean): Pair<DavResult, MultistatusPage> =
+    private suspend fun propfindPage(url: HttpUrl): Pair<DavResult, MultistatusPage> =
         gate.run("Propfind", false) {
             try {
-                val url = if (first) absoluteUri("$relativeDir/") else nextUrl!!
                 val body = PROPFIND_BODY.toRequestBody("application/xml".toMediaType())
                 val req = Request.Builder().url(url)
                     .header("Depth", "1")
@@ -355,7 +332,7 @@ class WebDavClient(
         }
 }
 
-data class MultistatusPage(val items: List<DavItem>, val nextLinkDescription: String?)
+data class MultistatusPage(val items: List<DavItem>, val nextLink: String?)
 
 /**
  * PROPFIND 分页适配器 —— M0 回填点。
@@ -367,7 +344,7 @@ object PropfindPager {
         val idx = responseDescription.indexOf("href=\"", ignoreCase = true)
         if (idx < 0) {
             val t = responseDescription.trim()
-            return if (t.startsWith("http") || t.startsWith("/")) t else null
+            return if (t.startsWith("http", ignoreCase = true) || t.startsWith("/") || t.startsWith("?")) t else null
         }
         val start = idx + 6
         val end = responseDescription.indexOf('"', start)
@@ -379,12 +356,11 @@ object PropfindPager {
 object MultistatusParser {
     data class Builder(
         val items: MutableList<DavItem> = ArrayList(),
-        var nextDesc: String? = null,
+        var nextLink: String? = null,
         var href: String? = null,
         var etag: String? = null,
         var lastModified: String? = null,
         var length: String? = null,
-        var respDesc: String? = null,
         var isCollection: Boolean = false,
         var inResponse: Boolean = false,
         var textBuf: StringBuilder? = null,
@@ -408,7 +384,10 @@ object MultistatusParser {
                     "response" -> {
                         state.inResponse = true
                         state.href = null; state.etag = null; state.lastModified = null
-                        state.length = null; state.respDesc = null; state.isCollection = false
+                        state.length = null; state.isCollection = false
+                    }
+                    "a" -> if (state.captureTag == "responsedescription") {
+                        state.nextLink = state.nextLink ?: attributes?.getValue("href")
                     }
                     "collection" -> if (state.inResponse) state.isCollection = true
                     "href", "getetag", "getlastmodified", "getcontentlength", "responsedescription" -> {
@@ -424,6 +403,7 @@ object MultistatusParser {
 
             override fun endElement(uri: String?, localName: String?, qName: String?) {
                 val name = localName ?: qName ?: return
+                if (name != state.captureTag && name != "response") return
                 val text = state.textBuf?.toString()
                 state.textBuf = null
                 state.captureTag = null
@@ -432,7 +412,7 @@ object MultistatusParser {
                     "getetag" -> if (state.inResponse) state.etag = text
                     "getlastmodified" -> if (state.inResponse) state.lastModified = text
                     "getcontentlength" -> if (state.inResponse) state.length = text
-                    "responsedescription" -> state.nextDesc = state.nextDesc ?: text
+                    "responsedescription" -> state.nextLink = state.nextLink ?: PropfindPager.extractNextLink(text)
                     "response" -> {
                         state.inResponse = false
                         val href = state.href
@@ -445,7 +425,7 @@ object MultistatusParser {
             }
         }
         parser.parse(java.io.ByteArrayInputStream(xml), handler)
-        return MultistatusPage(state.items, state.nextDesc)
+        return MultistatusPage(state.items, state.nextLink)
     }
 
     private fun buildItem(href: String, isCollection: Boolean, etag: String?, lastModified: String?, length: String?): DavItem? {

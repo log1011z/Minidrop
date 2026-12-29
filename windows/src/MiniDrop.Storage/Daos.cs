@@ -7,6 +7,7 @@ public sealed class MetaDao(Database db)
 {
     public const string HistoryCursorMonth = "history_cursor_month";
     public const string HistoryCursorBeforeId = "history_cursor_before_id";
+    public const string HistoryGapBeforeId = "history_gap_before_id";
     public const string HistoryInitialized = "history_initialized";
     public const string LastManualRefreshAt = "last_manual_refresh_at";
     public const string LastRemoteMaintenanceAt = "last_remote_maintenance_at";
@@ -87,19 +88,63 @@ public sealed class MessageDao(Database db)
         cmd.ExecuteNonQuery();
     }
 
-    /// <summary>附录 B 时间线分页（本地分页 + job 状态联查）。</summary>
-    public IReadOnlyList<TimelineRow> TimelinePage(int limit, int offset)
+    public bool DeleteUnpublished(string id)
     {
-        const string sql = """
+        using var connection = db.OpenConnection();
+        using var cmd = connection.Cmd(null, """
+            DELETE FROM messages WHERE id = $id AND EXISTS (
+                SELECT 1 FROM upload_jobs WHERE message_id = $id AND state != 'uploading'
+            )
+            """);
+        cmd.Set("$id", id);
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    public void SetFavorite(string id, bool favorite)
+    {
+        using var connection = db.OpenConnection();
+        using var cmd = connection.Cmd(null, favorite
+            ? "INSERT OR IGNORE INTO favorites(message_id) SELECT id FROM messages WHERE id = $id"
+            : "DELETE FROM favorites WHERE message_id = $id");
+        cmd.Set("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>先在本地全库匹配，再对结果分页。搜索词按字面匹配，保留文件名中的 % 和 _。</summary>
+    public IReadOnlyList<TimelineRow> TimelinePage(int limit, int offset,
+        TimelineFilter filter = TimelineFilter.All, string query = "")
+    {
+        using var connection = db.OpenConnection();
+        if (filter == TimelineFilter.Images)
+            connection.CreateFunction("is_image", (string name, string? mime) => FileTypes.IsImage(name, mime));
+        var condition = filter switch
+        {
+            TimelineFilter.Text => "m.text IS NOT NULL AND length(trim(m.text)) > 0",
+            TimelineFilter.Files => "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id)",
+            TimelineFilter.Images => "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND is_image(f.name, f.mime))",
+            TimelineFilter.Favorites => "fav.message_id IS NOT NULL",
+            TimelineFilter.Pending => "j.message_id IS NOT NULL",
+            _ => "1",
+        };
+        if (!string.IsNullOrWhiteSpace(query))
+            condition += """
+                 AND (instr(lower(m.text), $query) OR instr(lower(m.device_name), $query)
+                      OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND instr(lower(f.name), $query)))
+                """;
+        var sql = $"""
             SELECT m.id, m.remote_month, m.device_id, m.device_name, m.created_at, m.text, m.direction, m.received_at,
-                   j.state, j.attempts, j.next_attempt_at, j.bytes_done, j.bytes_total, j.error_code, j.error_message, j.enqueued_at, j.updated_at
+                   j.state, j.attempts, j.next_attempt_at, j.bytes_done, j.bytes_total, j.error_code, j.error_message, j.enqueued_at, j.updated_at,
+                   fav.message_id IS NOT NULL
             FROM messages m
             LEFT JOIN upload_jobs j ON j.message_id = m.id
+            LEFT JOIN favorites fav ON fav.message_id = m.id
+            WHERE {condition}
             ORDER BY m.created_at DESC, m.id DESC
             LIMIT $limit OFFSET $offset
             """;
-        using var connection = db.OpenConnection();
         using var cmd = connection.Cmd(null, sql);
+        if (!string.IsNullOrWhiteSpace(query))
+            cmd.Set("$query", query.Trim().ToLowerInvariant());
         cmd.Set("$limit", limit);
         cmd.Set("$offset", offset);
         using var r = cmd.ExecuteReader();
@@ -110,7 +155,7 @@ public sealed class MessageDao(Database db)
             JobRow? job = r.IsDBNull(8) ? null : new JobRow(
                 m.Id, StateStrings.ToJobState(r.GetString(8)), r.GetInt32(9), r.Int64OrNull(10),
                 r.GetInt64(11), r.GetInt64(12), r.Str(13), r.Str(14), r.GetString(15), r.GetString(16));
-            list.Add(new TimelineRow(m, job));
+            list.Add(new TimelineRow(m, job, r.GetBoolean(17)));
         }
         return list;
     }
@@ -173,8 +218,8 @@ public sealed class FileDao(Database db)
         using var connection = tx is null ? db.OpenConnection() : null;
         using var cmd = (tx?.Connection ?? connection!).Cmd(tx,
             """
-            INSERT OR REPLACE INTO files(file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state)
-            VALUES($fid, $mid, $idx, $name, $size, $mime, $sha, $direction, $source_path, $source_modified_at, $cache_path, $state)
+            INSERT OR REPLACE INTO files(file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state, cache_modified_at)
+            VALUES($fid, $mid, $idx, $name, $size, $mime, $sha, $direction, $source_path, $source_modified_at, $cache_path, $state, $cache_modified_at)
             """);
         Bind(cmd, f);
         cmd.ExecuteNonQuery();
@@ -200,6 +245,28 @@ public sealed class FileDao(Database db)
         return list;
     }
 
+    public ILookup<string, FileRow> ForTimeline(IEnumerable<string> messageIds)
+    {
+        using var connection = db.OpenConnection();
+        using var cmd = connection.Cmd(null, SelectSql +
+            " WHERE message_id IN (SELECT value FROM json_each($ids)) ORDER BY message_id, idx");
+        cmd.Set("$ids", System.Text.Json.JsonSerializer.Serialize(messageIds));
+        using var reader = cmd.ExecuteReader();
+        var rows = new List<FileRow>();
+        while (reader.Read()) rows.Add(Read(reader));
+        return rows.ToLookup(f => f.MessageId);
+    }
+
+    public void RecoverTransfers()
+    {
+        using var connection = db.OpenConnection();
+        using var cmd = connection.Cmd(null, """
+            UPDATE files SET state = CASE state WHEN 'uploading' THEN 'pending' ELSE 'remote' END
+            WHERE state IN ('uploading', 'downloading')
+            """);
+        cmd.ExecuteNonQuery();
+    }
+
     public void SetState(string fileId, string state)
     {
         using var connection = db.OpenConnection();
@@ -218,12 +285,12 @@ public sealed class FileDao(Database db)
         cmd.ExecuteNonQuery();
     }
 
-    public void SetCachePath(string fileId, string cachePath, string state)
+    public void SetCached(string fileId, string cachePath, long modifiedAt)
     {
         using var connection = db.OpenConnection();
-        using var cmd = connection.Cmd(null, "UPDATE files SET cache_path = $p, state = $s WHERE file_id = $fid");
+        using var cmd = connection.Cmd(null, "UPDATE files SET cache_path = $p, cache_modified_at = $mtime, state = 'cached' WHERE file_id = $fid");
         cmd.Set("$p", cachePath);
-        cmd.Set("$s", state);
+        cmd.Set("$mtime", modifiedAt);
         cmd.Set("$fid", fileId);
         cmd.ExecuteNonQuery();
     }
@@ -239,12 +306,12 @@ public sealed class FileDao(Database db)
     }
 
     private const string SelectSql =
-        "SELECT file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state FROM files";
+        "SELECT file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state, cache_modified_at FROM files";
 
     private static FileRow Read(SqliteDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetInt32(2), r.GetString(3), r.GetInt64(4),
         r.Str(5), r.Str(6), StateStrings.ToDirection(r.GetString(7)), r.Str(8),
-        r.Int64OrNull(9), r.Str(10), r.GetString(11));
+        r.Int64OrNull(9), r.Str(10), r.GetString(11), r.Int64OrNull(12));
 
     private static void Bind(SqliteCommand cmd, FileRow f)
     {
@@ -259,6 +326,7 @@ public sealed class FileDao(Database db)
         cmd.Set("$source_path", f.SourcePath);
         cmd.Set("$source_modified_at", f.SourceModifiedAt);
         cmd.Set("$cache_path", f.CachePath);
+        cmd.Set("$cache_modified_at", f.CacheModifiedAt);
         cmd.Set("$state", f.State);
     }
 }
@@ -390,7 +458,7 @@ public sealed class JobDao(Database db)
     {
         using var connection = db.OpenConnection();
         using var cmd = connection.Cmd(null,
-            "UPDATE upload_jobs SET state = 'queued', attempts = 0, next_attempt_at = NULL, error_code = NULL, error_message = NULL, updated_at = $u WHERE message_id = $mid AND state IN ('failed','retry_wait','uploading')");
+            "UPDATE upload_jobs SET state = 'queued', attempts = 0, next_attempt_at = NULL, error_code = NULL, error_message = NULL, updated_at = $u WHERE message_id = $mid AND state IN ('failed','retry_wait')");
         cmd.Set("$u", Now());
         cmd.Set("$mid", messageId);
         return cmd.ExecuteNonQuery() == 1;
@@ -427,7 +495,9 @@ public sealed class JobDao(Database db)
         cmd.Set("$upd", j.UpdatedAt);
     }
 
-    public static string Now() => DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+    public static string Now() => FormatUtc(DateTimeOffset.UtcNow);
+    public static string FormatUtc(DateTimeOffset at) =>
+        at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
 }
 
 public sealed class RejectedDao(Database db)

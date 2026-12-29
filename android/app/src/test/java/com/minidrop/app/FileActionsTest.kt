@@ -15,6 +15,7 @@ import com.minidrop.app.sync.StagedFile
 import com.minidrop.app.ui.TimelineViewModel
 import com.minidrop.app.webdav.WebDavClient
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import okhttp3.OkHttpClient
@@ -45,6 +46,7 @@ class FileActionsTest {
     private lateinit var fileId: String
     private var gets = 0
     private var responseCode = 200
+    private var beforeResponse: () -> Unit = {}
     private val content = "download content".toByteArray()
 
     @Before fun setup() = runBlocking {
@@ -56,6 +58,7 @@ class FileActionsTest {
         val dav = WebDavClient("https://test.invalid/MiniDrop/", "test", { "test" })
         val transport = OkHttpClient.Builder().addInterceptor { chain ->
             gets++
+            beforeResponse()
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                 .code(responseCode).message("test").body(content.toResponseBody()).build()
         }.build()
@@ -79,14 +82,129 @@ class FileActionsTest {
     }
 
     private suspend fun awaitAction() {
-        @Suppress("UNCHECKED_CAST")
         val active = TimelineViewModel::class.java.getDeclaredField("activeFileActions")
-            .apply { isAccessible = true }.get(vm) as Set<String>
+            .apply { isAccessible = true }.get(vm) as Map<*, *>
         withTimeout(5000) { while (active.isNotEmpty()) delay(10) }
     }
 
-    @Test fun oneClickDownloadsAndOpensThenSharesCachedFile() = runBlocking {
+    @Test fun textSharePreservesLinksAndLineBreaks() {
+        val text = "设计稿\nhttps://example.com/design?q=50%25"
+        vm.shareText(text)
+        val chooser = shadowOf(app).nextStartedActivity
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        @Suppress("DEPRECATION")
+        val intent = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND, intent.action)
+        assertEquals("text/plain", intent.type)
+        assertEquals(text, intent.getStringExtra(Intent.EXTRA_TEXT))
+    }
+
+    @Test fun downloadOnlyCachesWithoutOpeningAnExternalApp() = runBlocking {
         vm.downloadFile(fileId)
+        awaitAction()
+        assertEquals(FileStates.CACHED, db.fileDao().getById(fileId)?.state)
+        assertNull(shadowOf(app).nextStartedActivity)
+        vm.openFile(fileId)
+        awaitAction()
+        assertEquals(Intent.ACTION_VIEW, shadowOf(app).nextStartedActivity.action)
+        assertEquals(1, gets)
+    }
+
+    private suspend fun batchRow(): com.minidrop.app.data.db.TimelineRow {
+        val file = db.fileDao().getById(fileId)!!
+        db.fileDao().upsert(file.copy(fileId = UUID.randomUUID().toString(), idx = 1, name = "second.txt"))
+        return db.messageDao().timelineFlow(1).first().single().copy(direction = "in")
+    }
+
+    @Test fun batchSkipsCachedFilesAndRetriesOnlyFailures() = runBlocking {
+        val row = batchRow()
+        beforeResponse = { responseCode = if (gets == 1) 503 else 200 }
+        vm.downloadAll(row)
+        vm.batches.value[row.id]?.join()
+        assertEquals(2, gets)
+        assertEquals(1, db.fileDao().getByMessage(row.id).count { it.state == FileStates.CACHED })
+        vm.downloadAll(row)
+        vm.batches.value[row.id]?.join()
+        assertEquals(3, gets)
+        assertTrue(db.fileDao().getByMessage(row.id).all { it.state == FileStates.CACHED })
+        assertTrue(vm.batches.value.isEmpty())
+        assertNull(shadowOf(app).nextStartedActivity)
+    }
+
+    @Test fun saveCopyPreparesOriginalOnceAndKeepsTheChosenDocumentSeparate() = runBlocking {
+        val picker = requireNotNull(vm.prepareCopy(fileId))
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, picker.action)
+        assertEquals("document.txt", picker.getStringExtra(Intent.EXTRA_TITLE))
+        assertEquals("text/plain", picker.type)
+        assertTrue(picker.hasCategory(Intent.CATEGORY_OPENABLE))
+        val destination = Uri.parse("content://chosen-folder/独立副本.txt")
+        val output = java.io.ByteArrayOutputStream()
+        shadowOf(app.contentResolver).registerOutputStream(destination, output)
+        vm.saveCopy(fileId, null).join()
+        assertEquals(0, output.size())
+        assertNotNull(vm.prepareCopy(fileId))
+        vm.saveCopy(fileId, destination).join()
+        val cached = db.fileDao().getById(fileId)!!.cachePath!!
+        assertNotEquals(destination.toString(), cached)
+        assertTrue(File(cached).delete())
+        assertTrue(content.contentEquals(output.toByteArray()))
+        assertEquals(1, gets)
+    }
+
+    @Test fun failedDownloadDoesNotCreateAnEmptyDocument() = runBlocking {
+        responseCode = 503
+        assertNull(vm.prepareCopy(fileId))
+        assertNull(shadowOf(app).nextStartedActivity)
+    }
+
+    @Test fun shareBatchWaitsForAllFilesAndGrantsReadInAttachmentOrder() = runBlocking {
+        val row = batchRow()
+        val second = row.files.single { it.idx == 1 }
+        db.fileDao().upsert(second.copy(name = "第二个.pdf", mime = "application/pdf"))
+        beforeResponse = { responseCode = if (gets == 1) 503 else 200 }
+        vm.downloadAll(row, share = true)
+        vm.batches.value[row.id]?.join()
+        assertNull(shadowOf(app).nextStartedActivity)
+        vm.downloadAll(row, share = true)
+        vm.batches.value[row.id]?.join()
+        assertEquals(3, gets)
+        val chooser = shadowOf(app).nextStartedActivity
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        @Suppress("DEPRECATION")
+        val intent = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND_MULTIPLE, intent.action)
+        assertEquals("*/*", intent.type)
+        assertTrue(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        @Suppress("DEPRECATION")
+        val streams = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)!!
+        assertEquals(2, streams.size)
+        assertEquals(listOf("document.txt", "第二个.pdf"), streams.map { it.getQueryParameter("displayName") })
+        assertEquals(streams, List(2) { intent.clipData!!.getItemAt(it).uri })
+        assertTrue(streams.all { it.scheme == "content" })
+    }
+
+    @Test fun cancellingBatchDoesNotStartNextFile() = runBlocking {
+        val row = batchRow()
+        val started = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        beforeResponse = {
+            started.complete(Unit)
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        vm.downloadAll(row)
+        withTimeout(5000) { started.await() }
+        val job = vm.batches.value.getValue(row.id)
+        vm.downloadAll(row)
+        release.countDown()
+        withTimeout(5000) { job.join() }
+        assertTrue(job.isCancelled)
+        assertTrue(vm.batches.value.isEmpty())
+        assertEquals(1, gets)
+        assertTrue(db.fileDao().getByMessage(row.id).all { it.state == FileStates.REMOTE })
+    }
+
+    @Test fun oneClickDownloadsAndOpensThenSharesCachedFile() = runBlocking {
+        vm.openFile(fileId)
         awaitAction()
         assertEquals(FileStates.CACHED, db.fileDao().getById(fileId)?.state)
         val shadow = shadowOf(app)
@@ -113,14 +231,31 @@ class FileActionsTest {
         assertEquals(1, gets)
     }
 
+    @Test fun downloadErrorsPointToSettingsOrRefreshAndDismissOnRetry() = runBlocking {
+        responseCode = 401
+        vm.downloadFile(fileId)
+        awaitAction()
+        assertEquals("检查设置", vm.syncIssue.value?.actionText)
+        responseCode = 404
+        vm.downloadFile(fileId)
+        awaitAction()
+        assertEquals("刷新", vm.syncIssue.value?.actionText)
+        assertTrue(vm.syncIssue.value!!.hint.contains("找不到附件"))
+        responseCode = 200
+        vm.downloadFile(fileId)
+        awaitAction()
+        assertNull(vm.syncIssue.value)
+        assertEquals(FileStates.CACHED, db.fileDao().getById(fileId)!!.state)
+    }
+
     @Test fun failedDownloadDoesNotLaunchAnAppAndCanBeRetried() = runBlocking {
         responseCode = 503
-        vm.downloadFile(fileId)
+        vm.openFile(fileId)
         awaitAction()
         assertNull(shadowOf(app).nextStartedActivity)
         assertEquals(FileStates.FAILED, db.fileDao().getById(fileId)?.state)
         responseCode = 200
-        vm.downloadFile(fileId)
+        vm.openFile(fileId)
         awaitAction()
         assertEquals(Intent.ACTION_VIEW, shadowOf(app).nextStartedActivity.action)
     }
@@ -135,8 +270,8 @@ class FileActionsTest {
         assertEquals(FileStates.CACHED, db.fileDao().getById(fileId)?.state)
         vm.openFile(fileId)
         awaitAction()
-        assertEquals("photo.png", vm.imagePreview.value?.name)
-        assertEquals(db.fileDao().getById(fileId)?.cachePath, vm.imagePreview.value?.path)
+        assertEquals("photo.png", vm.imagePreview.value?.selected?.name)
+        assertEquals(db.fileDao().getById(fileId)?.cachePath, vm.imagePreview.value?.selected?.path)
         assertNull(shadowOf(app).nextStartedActivity)
         vm.dismissImagePreview()
         assertNull(vm.imagePreview.value)
@@ -145,13 +280,74 @@ class FileActionsTest {
         assertEquals(1, gets)
     }
 
+    @Test fun inspectStagedDocumentBeforeSending() {
+        val draft = File(app.cacheDir, "staged-file").apply { writeBytes(content) }
+        vm.previewAttachment(StagedFile(draft, "会议记录.txt"))
+        val intent = shadowOf(app).nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, intent.action)
+        assertEquals("text/plain", intent.type)
+        assertEquals("content", intent.data?.scheme)
+        assertTrue(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        assertTrue(draft.isFile)
+        assertNull(vm.imagePreview.value)
+        assertEquals(0, gets)
+    }
+
+    @Test fun galleryKeepsAttachmentOrderAndSkipsDocumentsAndCloudImages() = runBlocking {
+        val first = File(app.cacheDir, "one.png").apply { writeBytes(content) }
+        val second = File(app.cacheDir, "two.jpg").apply { writeBytes(content) }
+        val original = db.fileDao().getById(fileId)!!
+        val photo = original.copy(idx = 1, name = first.name, fileId = "one", sourcePath = first.path,
+            sourceModifiedAt = first.lastModified(), state = FileStates.PENDING, mime = "image/png")
+        db.fileDao().upsert(photo)
+        db.fileDao().upsert(photo.copy(idx = 2, name = "cloud.png", fileId = "cloud", sourcePath = null))
+        db.fileDao().upsert(photo.copy(idx = 3, name = second.name, fileId = "two", sourcePath = null,
+            state = FileStates.CACHED, cachePath = second.path, mime = "image/jpeg"))
+        vm.openFile("two")
+        awaitAction()
+        val gallery = vm.imagePreview.value!!
+        assertEquals(1, gallery.initialIndex)
+        assertEquals(listOf(first.path, second.path), gallery.images.map { it.path })
+        vm.usePreview(gallery.images.first(), share = false)
+        assertEquals("image/png", shadowOf(app).nextStartedActivity.type)
+        assertEquals(0, gets)
+    }
+
+    @Test fun changedOrMissingPendingSourceDoesNotShareOpenOrDownload() = runBlocking {
+        val source = File(app.cacheDir, "待发.txt").apply { writeBytes(content) }
+        val file = db.fileDao().getById(fileId)!!.copy(state = FileStates.PENDING, sourcePath = source.path,
+            sourceModifiedAt = source.lastModified())
+        db.fileDao().upsert(file)
+        source.appendText("已修改")
+        vm.shareFile(fileId)
+        awaitAction()
+        assertNull(shadowOf(app).nextStartedActivity)
+        assertTrue(source.delete())
+        vm.openFile(fileId)
+        awaitAction()
+        assertNull(shadowOf(app).nextStartedActivity)
+        assertEquals(FileStates.PENDING, db.fileDao().getById(fileId)?.state)
+        assertEquals(0, gets)
+    }
+
     @Test fun outgoingImagePreviewsSourceWithoutDownloading() = runBlocking {
         val source = File(app.cacheDir, "source.png").apply { writeBytes(content) }
         val file = db.fileDao().getById(fileId)!!
-        db.fileDao().upsert(file.copy(name = "source.png", mime = "image/png", sourcePath = source.path))
+        db.fileDao().upsert(file.copy(name = "source.png", mime = "image/png", sourcePath = source.path,
+            sourceModifiedAt = source.lastModified(), state = FileStates.PENDING))
         vm.openFile(fileId)
         awaitAction()
-        assertEquals(source.path, vm.imagePreview.value?.path)
+        assertEquals(source.path, vm.imagePreview.value?.selected?.path)
+        vm.usePreview(vm.imagePreview.value!!.selected, share = true)
+        val chooser = shadowOf(app).nextStartedActivity
+        @Suppress("DEPRECATION")
+        val intent = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND, intent.action)
+        assertEquals("image/png", intent.type)
+        vm.usePreview(vm.imagePreview.value!!.selected, share = false)
+        val opened = shadowOf(app).nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, opened.action)
+        assertEquals(intent.clipData!!.getItemAt(0).uri, opened.data)
         assertEquals(0, gets)
     }
 }

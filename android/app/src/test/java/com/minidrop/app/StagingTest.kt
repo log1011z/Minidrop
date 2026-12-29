@@ -42,7 +42,7 @@ class StagingTest {
     }
 
     @Test fun copiesBeforeEnqueueAndPreservesFilename() = runBlocking {
-        val result = Staging.copyAll(context, listOf(sourceUri), 1024) { _, _ -> }
+        val result = Staging.copyAll(context, listOf(sourceUri), 1024) { _, _, _ -> }
         assertTrue(result.toString(), result is Staging.CopyResult.Ok)
         val copied = (result as Staging.CopyResult.Ok).files.single()
         assertEquals(source.name, copied.displayName)
@@ -52,15 +52,26 @@ class StagingTest {
     @Test fun failureOnSecondFileRemovesFirstAndPartialFile() = runBlocking {
         val missing = Uri.parse("content://shared/missing.txt")
         shadowOf(context.contentResolver).registerInputStreamSupplier(missing) { throw java.io.FileNotFoundException() }
-        val result = Staging.copyAll(context, listOf(sourceUri, missing), 1024) { _, _ -> }
+        val result = Staging.copyAll(context, listOf(sourceUri, missing), 1024) { _, _, _ -> }
         assertTrue(result is Staging.CopyResult.Failed)
+        assertTrue((result as Staging.CopyResult.Failed).text.contains("missing.txt"))
         assertEquals(0, staging.listFiles().orEmpty().size)
     }
 
     @Test fun unknownReportedSizeStillEnforcesByteLimitAndCleansUp() = runBlocking {
-        val result = Staging.copyAll(context, listOf(sourceUri), 1) { _, _ -> }
+        val result = Staging.copyAll(context, listOf(sourceUri), 1) { _, _, _ -> }
         assertTrue(result.toString(), result is Staging.CopyResult.TooLarge)
+        assertTrue((result as Staging.CopyResult.TooLarge).text.contains(source.name))
         assertEquals(0, staging.listFiles().orEmpty().size)
+    }
+
+    @Test fun multiSelectionIdentifiesTheOversizeFile() = runBlocking {
+        val large = Uri.parse("content://shared/big.pdf")
+        shadowOf(context.contentResolver).registerInputStreamSupplier(large) { ByteArray(1024 * 1024 + 1).inputStream() }
+        val result = Staging.copyAll(context, listOf(sourceUri, large), 1024 * 1024) { _, _, _ -> }
+        assertEquals("超过单文件上限 1 MB · big.pdf", (result as Staging.CopyResult.TooLarge).text)
+        assertEquals(0, staging.listFiles().orEmpty().size)
+        assertTrue(source.isFile)
     }
 
     @Test fun cancellationAfterFirstFileRemovesStagedFiles() = runBlocking {
@@ -68,7 +79,7 @@ class StagingTest {
         try {
             Staging.copyAll(context, listOf(sourceUri, sourceUri), 1024,
                 isCancelled = { cancelled },
-            ) { index, _ -> if (index == 1) cancelled = true }
+            ) { index, _, _ -> if (index == 1) cancelled = true }
             fail("Expected cancellation")
         } catch (_: CancellationException) {
             assertEquals(0, staging.listFiles().orEmpty().size)

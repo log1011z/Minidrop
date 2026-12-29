@@ -13,6 +13,14 @@ using Application = System.Windows.Application;
 
 public partial class App : Application
 {
+    public App() : this(startServices: true) { }
+
+    // WPF 在首次 Dispatcher 循环中触发 Startup，即使只调用 InitializeComponent。
+    public App(bool startServices)
+    {
+        if (startServices) Startup += OnStartup;
+    }
+
     private SingleInstance? _singleInstance;
     private TaskbarIcon? _tray;
     private byte[]? _trayIconData;
@@ -29,6 +37,7 @@ public partial class App : Application
     private async void OnStartup(object sender, StartupEventArgs e)
     {
         Settings = AppSettings.Load();
+        ApplyTheme(Settings.Theme);
         Log = new FileDiagLog(FileDiagLog.DefaultDir());
 
         // 全局异常兜底：托盘常驻应用不应因单次异常闪退；全部落诊断日志
@@ -53,8 +62,9 @@ public partial class App : Application
         _singleInstance = new SingleInstance();
         if (!_singleInstance.IsFirstInstance())
         {
-            if (e.Args.Length > 0 && !await SingleInstance.TryForwardToFirstInstanceAsync(e.Args, null))
-                MessageBox.Show("未能把文件加入 MiniDrop，请打开 MiniDrop 后重试。", "MiniDrop 分享失败",
+            if (!await SingleInstance.TryForwardToFirstInstanceAsync(e.Args, null))
+                MessageBox.Show(e.Args.Length == 0 ? "正在运行的 MiniDrop 没有响应，请稍后重试。"
+                    : "未能把文件加入 MiniDrop，请打开 MiniDrop 后重试。", "MiniDrop",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
             Shutdown();
             return;
@@ -66,8 +76,7 @@ public partial class App : Application
 
         OptionsFactory = () =>
         {
-            // 每次读取最新配置：设置窗口保存后立即生效（避免内存快照过期）
-            var s = AppSettings.Load();
+            var s = Settings;
             return new AppOptions
             {
                 DeviceId = s.DeviceId,
@@ -86,17 +95,19 @@ public partial class App : Application
         recovery.Recover();
         recovery.LocalCleanup(DateTimeOffset.UtcNow);
 
-        WebDavClient DavFactory() => new(new WebDavOptions
+        WebDavClient DavFactory()
         {
-            // 每次读取最新配置：账号/根 URL 在设置保存后立即生效
-            RootUrl = WebDavClient.NormalizeRootUrl(AppSettings.Load().RootUrl),
-            Account = AppSettings.Load().Account,
-            PasswordProvider = CredentialManager.Load,
-        }, Gate);
+            var s = Settings;
+            var password = CredentialManager.Load();
+            return new WebDavClient(new WebDavOptions
+            {
+                RootUrl = WebDavClient.NormalizeRootUrl(s.RootUrl),
+                Account = s.Account,
+                PasswordProvider = () => password,
+            }, Gate);
+        }
 
         _pump = new UploadPump(Db, DavFactory, transfers, Log);
-        _pump.StartBackgroundLoop(((App)Current).GetAppCts().Token);
-
         var sync = new SyncCoordinator(Db, DavFactory, OptionsFactory, mutex, Log);
         var maintenance = new MaintenanceService(Db, DavFactory, OptionsFactory, mutex, sync, Log);
         sync.Maintenance = maintenance;
@@ -141,15 +152,23 @@ public partial class App : Application
         // 主窗口（热键在窗口 OnSourceInitialized 注册）
         _mainVm = new MainViewModel();
         var window = new MainWindow(_mainVm) { App = this };
+        window.UpdateSendShortcut(Settings.SendWithCtrlEnter);
         MainWindow = window;
         SendToShortcut.Ensure();
+        _pump.UploadFailed += () => Dispatcher.BeginInvoke(() =>
+        {
+            _mainVm.StatusText = "有投递未能上传，请查看失败原因并重试";
+            if (Settings.NotifyOnSendFailure && !window.IsActive)
+                ShowTrayBalloon("MiniDrop 上传失败", _mainVm.StatusText);
+        });
+        if (Settings.IsConfigured) _pump.StartBackgroundLoop(_appCts.Token);
 
         // Accept shares only after the view model exists; acknowledge after durable enqueue.
         _singleInstance.StartServer(async (files, text) =>
             await await Dispatcher.InvokeAsync(async () =>
             {
                 ShowMainWindow();
-                return await _mainVm.SendFilesAsync(files, text);
+                return files.Count == 0 || await _mainVm.SendFilesAsync(files, text);
             }));
 
         if (e.Args.Length > 0)
@@ -160,8 +179,7 @@ public partial class App : Application
         window.Show();
     }
 
-    private CancellationTokenSource _appCts = new();
-    private CancellationTokenSource GetAppCts() => _appCts;
+    private readonly CancellationTokenSource _appCts = new();
 
     private void BuildTrayMenu()
     {
@@ -184,10 +202,8 @@ public partial class App : Application
 
     public void ShowMainWindow()
     {
-        var w = MainWindow as MainWindow;
-        if (w is null)
-            return;
-        w.ShowFromTray();
+        if (_settingsWindow is not null) { _settingsWindow.Activate(); return; }
+        (MainWindow as MainWindow)?.ShowFromTray();
     }
 
     public void ToggleMainWindow()
@@ -201,12 +217,45 @@ public partial class App : Application
             w.ShowFromTray();
     }
 
-    public void ShowSettings()
+    public void ApplyTheme(string preference)
     {
-        var settingsWindow = new SettingsWindow { Owner = MainWindow };
-        settingsWindow.ShowDialog();
-        Settings = AppSettings.Load(); // 保存后立即刷新内存快照
-        _mainVm?.ReloadFromDb();
+#pragma warning disable WPF0001 // WPF Fluent theme switching is experimental in .NET 10.
+        ThemeMode = preference switch
+        {
+            "Dark" => ThemeMode.Dark,
+            "Light" => ThemeMode.Light,
+            _ => ThemeMode.System,
+        };
+#pragma warning restore WPF0001
+    }
+
+    private SettingsWindow? _settingsWindow;
+
+    public void ShowSettings(bool openShortcuts = false)
+    {
+        if (_settingsWindow is not null) { _settingsWindow.Activate(); return; }
+        var wasConfigured = Settings.IsConfigured;
+        var vm = new SettingsViewModel(() => Settings.Copy(), saved =>
+        {
+            saved.Save();
+            Settings = saved;
+        });
+        _settingsWindow = new SettingsWindow(vm) { Owner = MainWindow };
+        if (openShortcuts) _settingsWindow.ShowShortcuts();
+        try
+        {
+            if (_settingsWindow.ShowDialog() != true) return;
+        }
+        finally { _settingsWindow = null; }
+        if (!wasConfigured && Settings.IsConfigured) _pump!.StartBackgroundLoop(_appCts.Token);
+        ApplyTheme(Settings.Theme);
+        if (_mainVm is not null)
+        {
+            _mainVm.ReloadFromDb();
+            _mainVm.SyncIssue = null;
+            _mainVm.StatusText = "设置已保存";
+        }
+        (MainWindow as MainWindow)?.UpdateSendShortcut(Settings.SendWithCtrlEnter);
     }
 
     public void ShowTrayBalloon(string title, string text)
@@ -223,6 +272,7 @@ public partial class App : Application
 
     public void ExitApp()
     {
+        _mainVm?.ClearAttachmentsCommand.Execute(null);
         _appCts.Cancel();
         _tray?.Dispose();
         _singleInstance?.Dispose();

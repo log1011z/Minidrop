@@ -156,6 +156,10 @@ public sealed class Database : IDisposable
             CREATE INDEX IF NOT EXISTS idx_messages_month
               ON messages(remote_month, id DESC);
 
+            CREATE TABLE IF NOT EXISTS favorites (
+              message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS files (
               file_id      TEXT PRIMARY KEY,
               message_id   TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -168,6 +172,7 @@ public sealed class Database : IDisposable
               source_path  TEXT,
               source_modified_at INTEGER,
               cache_path   TEXT,
+              cache_modified_at INTEGER,
               state        TEXT NOT NULL,
               UNIQUE(message_id, idx)
             );
@@ -206,5 +211,9 @@ public sealed class Database : IDisposable
               last_tombstone_signature TEXT
             );
             """);
+        using var column = _connection.CreateCommand();
+        column.CommandText = "SELECT 1 FROM pragma_table_info('files') WHERE name = 'cache_modified_at'";
+        if (column.ExecuteScalar() is null)
+            Execute("ALTER TABLE files ADD COLUMN cache_modified_at INTEGER");
     }
 }

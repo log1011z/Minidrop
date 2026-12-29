@@ -39,6 +39,23 @@ public class SingleInstanceTests
     }
 
     [Fact]
+    public async Task Relaunch_ActivatesWithoutSharing_ThenStillAcceptsFiles()
+    {
+        var pipe = "MiniDrop.Tests." + Guid.NewGuid();
+        using var receiver = new SingleInstance(pipe);
+        var requests = new List<int>();
+        receiver.StartServer((files, _) =>
+        {
+            requests.Add(files.Count);
+            return Task.FromResult(true);
+        });
+        Assert.True(await SingleInstance.TryForwardToFirstInstanceAsync([], null, pipe));
+        Assert.False(await SingleInstance.TryForwardToFirstInstanceAsync([], "not a share", pipe));
+        Assert.True(await SingleInstance.TryForwardToFirstInstanceAsync(["photo.png"], null, pipe));
+        Assert.Equal(new[] { 0, 1 }, requests);
+    }
+
+    [Fact]
     public async Task ConcurrentShares_AreAllAcknowledgedExactlyOnce()
     {
         var pipe = "MiniDrop.Tests." + Guid.NewGuid();

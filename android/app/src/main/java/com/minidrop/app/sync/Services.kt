@@ -21,7 +21,10 @@ import com.minidrop.app.data.db.nowUtcString
 import com.minidrop.app.webdav.DavStatus
 import com.minidrop.app.webdav.ErrorClassifier
 import com.minidrop.app.webdav.WebDavClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -50,6 +53,23 @@ class SendService(
         return enqueue(text, emptyList())
     }
 
+    /** 系统分享中用户确认转为 TXT 后，将原文和其他附件一次入队。 */
+    suspend fun enqueueTextFile(text: String, files: List<StagedFile>): SendResult {
+        val attachment = when (val result = Staging.fromText(context, text, maxFileBytes())) {
+            is Staging.CopyResult.Failed -> return SendResult.Fail(result.text)
+            is Staging.CopyResult.TooLarge -> return SendResult.Fail(result.text)
+            is Staging.CopyResult.Ok -> result.files
+        }
+        var queued = false
+        try {
+            val result = enqueueFiles(attachment + files, null)
+            queued = result is SendResult.Ok
+            return result
+        } finally {
+            if (!queued) Staging.cleanup(attachment)
+        }
+    }
+
     suspend fun enqueueFiles(files: List<StagedFile>, text: String?): SendResult {
         awaitReady()
         if (files.isEmpty()) return SendResult.Fail("没有文件")
@@ -61,7 +81,7 @@ class SendService(
         for (f in files) {
             if (!MessageJson.isValidFileName(f.displayName)) return SendResult.Fail("文件名不支持，请改名后重试")
             if (f.file.length() > maxBytes) {
-                return SendResult.Fail("单个文件不能超过 ${maxBytes / (1024 * 1024)} MB")
+                return SendResult.Fail(Staging.sizeError(f.displayName, maxBytes))
             }
             if (!f.file.canRead()) return SendResult.Fail("文件不可读：" + f.displayName)
         }
@@ -113,6 +133,15 @@ class SendService(
 
 data class StagedFile(val file: File, val displayName: String)
 
+internal fun FileEntity.sourceIssue(): String? {
+    val source = sourcePath?.let(::File)
+    return when {
+        source == null || !source.isFile -> ErrorCodes.SOURCE_MISSING
+        source.length() != size || source.lastModified() != sourceModifiedAt -> ErrorCodes.SOURCE_CHANGED
+        else -> null
+    }
+}
+
 /**
  * 上传泵（§5.2–5.4）：由唯一 UploadPumpWorker 调用；SQLite 是唯一队列真相源。
  */
@@ -121,13 +150,16 @@ class UploadPump(
     private val dav: () -> WebDavClient,
     private val maxFileBytes: () -> Long,
 ) {
-    suspend fun drain(): Int {
+    internal val mutex = Mutex()
+
+    suspend fun drain(): Int = mutex.withLock {
         var processed = 0
         while (true) {
-            val job = db.jobDao().claimNext(System.currentTimeMillis()) ?: return processed
+            val job = db.jobDao().claimNext(System.currentTimeMillis()) ?: break
             processed++
             processClaimed(job.messageId)
         }
+        processed
     }
 
     private suspend fun processClaimed(messageId: String) {
@@ -162,23 +194,30 @@ class UploadPump(
             return
         }
 
-        var completed = job.bytesDone
+        suspend fun checkSource(file: FileEntity): Boolean {
+            val code = file.sourceIssue() ?: return true
+            val reason = if (code == ErrorCodes.SOURCE_MISSING) "已丢失" else "已修改"
+            failJob(job.messageId, job.attempts, code, "「${file.name}」的本机副本$reason，请重新添加到草稿发送")
+            return false
+        }
+
+        var completed = files.filter { it.state == FileStates.UPLOADED }.sumOf { it.size }
+        if (completed != job.bytesDone) db.jobDao().setProgress(job.messageId, completed, nowUtcString())
         for (file in files) {
             if (file.state == FileStates.UPLOADED) continue
 
-            if (file.sourcePath == null || !File(file.sourcePath).exists()) {
-                failJob(job.messageId, job.attempts, ErrorCodes.SOURCE_MISSING, "原文件不存在或已移动")
-                return
-            }
+            if (!checkSource(file)) return
             val f = File(file.sourcePath!!)
-            if (f.length() != file.size || f.lastModified() != file.sourceModifiedAt) {
-                failJob(job.messageId, job.attempts, ErrorCodes.SOURCE_CHANGED, "文件在发送后发生变化，请重新发送")
-                return
-            }
 
             db.fileDao().setState(file.fileId, FileStates.UPLOADING)
+            var lastUpdate = -250L
             val (put, sha) = client.putFile(RemotePaths.filePath(file.fileId), f) { pos ->
-                // 进度节流由调用方节流；此处直接写库（Worker 中低频）
+                // OkHttp 在 IO 线程写入，每秒最多通知界面四次。
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (pos < file.size && now - lastUpdate >= 250) {
+                    db.jobDao().setInFlightProgress(job.messageId, completed + pos)
+                    lastUpdate = now
+                }
             }
             if (put.ok && sha != null) {
                 db.fileDao().setUploaded(file.fileId, sha)
@@ -186,19 +225,14 @@ class UploadPump(
                 db.jobDao().setProgress(job.messageId, completed, nowUtcString())
             } else {
                 db.fileDao().setState(file.fileId, FileStates.PENDING)
+                db.jobDao().setProgress(job.messageId, completed, nowUtcString())
                 classifyFailure(job, put, "上传失败，请稍后重试")
                 return
             }
         }
 
         // 发布前再核对源文件（前后核对，Android 只核 size 与 mtime）
-        for (file in files) {
-            val f = file.sourcePath?.let(::File)
-            if (f == null || !f.exists() || f.length() != file.size || f.lastModified() != file.sourceModifiedAt) {
-                failJob(job.messageId, job.attempts, ErrorCodes.SOURCE_CHANGED, "文件在发送后发生变化，请重新发送")
-                return
-            }
-        }
+        for (file in files) if (!checkSource(file)) return
 
         val draft = MessageJson.Draft(
             id = msg.id,
@@ -264,14 +298,29 @@ class DeleteService(
         data class Fail(val text: String) : Result()
     }
 
-    suspend fun delete(messageId: String): Result {
+    suspend fun delete(messageId: String, localOnly: Boolean = false): Result {
+        // 读取任务和删除放在同一事务，避免用户确认期间上传任务已发布。
+        val localResult = db.withTransaction {
+            val job = db.jobDao().getById(messageId)
+            when {
+                job?.state == JobStates.UPLOADING -> Result.Fail("正在上传，请稍后再删除")
+                job != null -> {
+                    db.messageDao().delete(messageId)
+                    Result.Ok
+                }
+                localOnly -> Result.Fail("投递状态已改变，请重新确认删除")
+                else -> null
+            }
+        }
+        if (localResult != null) return localResult
         val msg = db.messageDao().getById(messageId) ?: return Result.Ok
 
-        val mkTomb = dav().ensureDirectory(RemotePaths.tombstonesMonthDir(msg.remoteMonth))
+        val client = dav()
+        val mkTomb = client.ensureDirectory(RemotePaths.tombstonesMonthDir(msg.remoteMonth))
         if (!mkTomb.ok) return Result.Fail("删除失败，请检查网络")
 
         val tombstone = MessageJson.serializeTombstone(msg.id, nowUtcString(), deviceId())
-        val put = dav().put(RemotePaths.tombstonePath(msg.remoteMonth, msg.id), tombstone)
+        val put = client.put(RemotePaths.tombstonePath(msg.remoteMonth, msg.id), tombstone)
         if (!put.ok) return Result.Fail("删除失败，请检查网络")
 
         val fileRows = db.fileDao().getByMessage(messageId)
@@ -279,18 +328,15 @@ class DeleteService(
 
         var allFilesOk = true
         for (f in fileRows) {
-            val del = dav().delete(RemotePaths.filePath(f.fileId))
+            val del = client.delete(RemotePaths.filePath(f.fileId))
             if (!del.ok) allFilesOk = false
         }
         if (allFilesOk) {
-            dav().delete(RemotePaths.messagePath(msg.remoteMonth, msg.id))
+            client.delete(RemotePaths.messagePath(msg.remoteMonth, msg.id))
         }
         return Result.Ok
     }
 }
-
-/** 实时字节上限触发：下载字节数超过消息声明的文件大小。 */
-class DownloadSizeExceeded : Exception("total > declared size")
 
 /** 文件下载与打开（§8）：用户动作触发；.part + SHA-256 校验 + 原子改名。 */
 class DownloadService(
@@ -301,27 +347,52 @@ class DownloadService(
 ) {
     sealed class Result {
         data class Ok(val cachePath: String) : Result()
-        data class Fail(val text: String?) : Result()
+        data class Fail(val text: String?, val remoteStatus: DavStatus? = null) : Result()
     }
 
-    suspend fun download(fileId: String): Result {
-        val file = db.fileDao().getById(fileId) ?: return Result.Fail("文件不存在")
+    private fun downloadError(status: DavStatus) = Result.Fail(when (status) {
+        DavStatus.AUTH_ERROR -> "账号或应用密码不可用"
+        DavStatus.NOT_FOUND -> "云端找不到附件，请刷新投递箱"
+        DavStatus.RATE_LIMITED -> "下载请求过于频繁，请稍后再试"
+        DavStatus.QUOTA_ERROR -> "账户空间或流量不足"
+        DavStatus.SERVER_ERROR -> "服务器暂时不可用，请稍后重试"
+        DavStatus.NETWORK_ERROR -> "下载中断，请检查网络后重试"
+        else -> "下载失败，请重试"
+    }, status)
+
+    suspend fun download(fileId: String, onProgress: (Int) -> Unit = {}): Result = withContext(Dispatchers.IO) {
+        val file = db.fileDao().getById(fileId) ?: return@withContext Result.Fail("文件不存在")
         if (file.state == FileStates.CACHED && !file.cachePath.isNullOrEmpty()) {
-            return Result.Ok(file.cachePath!!)
+            return@withContext Result.Ok(file.cachePath)
         }
 
         // SAF 下载目录模式：文件落在用户选择的目录，文件管理器可见
         val treeUri = downloadTreeUri()
             ?.takeIf { SafeDownloads.isPersisted(context, it) }
             ?.let { android.net.Uri.parse(it) }
-        if (treeUri != null) {
-            return downloadToSaf(fileId, file, treeUri)
+        var lastPercent = -1
+        fun progress(total: Long) {
+            if (total > file.size) throw com.minidrop.app.core.DownloadSizeExceeded()
+            val percent = (total * 100.0 / file.size.coerceAtLeast(1)).toInt()
+            if (lastPercent != percent) {
+                lastPercent = percent
+                onProgress(percent)
+            }
         }
-        return downloadToPrivate(fileId, file)
+        try {
+            db.fileDao().setState(fileId, FileStates.DOWNLOADING)
+            if (treeUri != null) downloadToSaf(fileId, file, treeUri, ::progress)
+            else downloadToPrivate(fileId, file, ::progress)
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                if (db.fileDao().getById(fileId)?.state == FileStates.DOWNLOADING)
+                    db.fileDao().setState(fileId, FileStates.REMOTE)
+            }
+            throw e
+        }
     }
 
-    private suspend fun downloadToSaf(fileId: String, file: com.minidrop.app.data.db.FileEntity, treeUri: android.net.Uri): Result {
-        db.fileDao().setState(fileId, FileStates.DOWNLOADING)
+    private suspend fun downloadToSaf(fileId: String, file: com.minidrop.app.data.db.FileEntity, treeUri: android.net.Uri, progress: (Long) -> Unit): Result {
         SafeDownloads.cleanupStaleParts(context, treeUri)
         var documentUri: android.net.Uri? = null
         val mime = file.mime?.takeIf { it != "application/octet-stream" }
@@ -338,7 +409,6 @@ class DownloadService(
             documentUri = tempUri
 
             // 2) 流式写入 + 边下边算 SHA-256 + 实时字节上限
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
             var total = 0L
             val sink = context.contentResolver.openOutputStream(tempUri, "w")
                 ?: run {
@@ -346,21 +416,19 @@ class DownloadService(
                     db.fileDao().setState(fileId, FileStates.FAILED)
                     return Result.Fail("下载目录不可用，请到设置中重新选择")
                 }
-            val result = sink.use { out ->
-                dav().getToStream(RemotePaths.filePath(fileId), out) { chunk ->
-                    digest.update(chunk)
-                    total += chunk.size
-                    if (total > file.size) throw com.minidrop.app.core.DownloadSizeExceeded()
+            val (result, sha) = sink.use { out ->
+                dav().getToStream(RemotePaths.filePath(fileId), out) {
+                    total = it
+                    progress(it)
                 }
             }
             if (!result.ok) {
                 SafeDownloads.delete(context, tempUri)
                 db.fileDao().setState(fileId, FileStates.FAILED)
-                return Result.Fail("下载失败，请重试")
+                return downloadError(result.status)
             }
 
             // 3) 校验大小与 SHA-256，全部通过才改为最终名称
-            val sha = digest.digest().joinToString("") { "%02x".format(it) }
             if (total != file.size || (file.sha256 != null && file.sha256 != sha)) {
                 SafeDownloads.delete(context, tempUri)
                 db.fileDao().setState(fileId, FileStates.FAILED)
@@ -368,16 +436,17 @@ class DownloadService(
             }
             val finalUri = SafeDownloads.renameDocument(context, tempUri, file.name)
             documentUri = finalUri
-            db.fileDao().setCachePath(fileId, finalUri.toString(), FileStates.CACHED)
+            withContext(NonCancellable) {
+                db.fileDao().setCachePath(fileId, finalUri.toString(), FileStates.CACHED)
+            }
             Result.Ok(finalUri.toString())
         } catch (_: com.minidrop.app.core.DownloadSizeExceeded) {
             documentUri?.let { SafeDownloads.delete(context, it) }
             db.fileDao().setState(fileId, FileStates.FAILED)
             Result.Fail("文件超过预期大小")
-        } catch (_: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             documentUri?.let { SafeDownloads.delete(context, it) }
-            db.fileDao().setState(fileId, FileStates.REMOTE)
-            Result.Fail(null)
+            throw e
         } catch (_: Exception) {
             documentUri?.let { SafeDownloads.delete(context, it) }
             db.fileDao().setState(fileId, FileStates.FAILED)
@@ -385,17 +454,18 @@ class DownloadService(
         }
     }
 
-    private suspend fun downloadToPrivate(fileId: String, file: com.minidrop.app.data.db.FileEntity): Result {
+    private suspend fun downloadToPrivate(fileId: String, file: com.minidrop.app.data.db.FileEntity, progress: (Long) -> Unit): Result {
         val dir = File(context.filesDir, "downloads").apply { mkdirs() }
         val part = File(dir, "$fileId.part")
 
-        db.fileDao().setState(fileId, FileStates.DOWNLOADING)
         return try {
-            val (result, sha) = dav().getToFile(RemotePaths.filePath(fileId), part) { }
+            val (result, sha) = part.outputStream().use {
+                dav().getToStream(RemotePaths.filePath(fileId), it, progress)
+            }
             if (!result.ok) {
                 part.delete()
                 db.fileDao().setState(fileId, FileStates.FAILED)
-                return Result.Fail("下载失败，请重试")
+                return downloadError(result.status)
             }
             if (part.length() != file.size || (file.sha256 != null && sha != file.sha256)) {
                 part.delete()
@@ -408,12 +478,13 @@ class DownloadService(
                 db.fileDao().setState(fileId, FileStates.FAILED)
                 return Result.Fail("下载失败，请重试")
             }
-            db.fileDao().setCachePath(fileId, finalPath.absolutePath, FileStates.CACHED)
+            withContext(NonCancellable) {
+                db.fileDao().setCachePath(fileId, finalPath.absolutePath, FileStates.CACHED)
+            }
             Result.Ok(finalPath.absolutePath)
-        } catch (_: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             part.delete()
-            db.fileDao().setState(fileId, FileStates.REMOTE)
-            Result.Fail(null)
+            throw e
         } catch (_: Exception) {
             part.delete()
             db.fileDao().setState(fileId, FileStates.FAILED)
@@ -473,10 +544,12 @@ class MaintenanceService(
     }
 
     private suspend fun runCore(): MaintainOutcome {
+        val client = dav()
         val cutoffMonth = UlidClock.expiryMonth()
         var budget = 100
         var processed = 0
         var scanError = false
+        var failed = 0
         var month = cutoffMonth
 
         for (i in 0 until 12) {
@@ -492,47 +565,44 @@ class MaintenanceService(
             // 1) R∩T 收敛
             for (item in scan.items.filter { it.id in tombIds }) {
                 if (budget <= 0) break
-                if (coordinator.converge(month, item.id)) processed++
+                if (coordinator.converge(month, item.id)) processed++ else failed++
                 budget--
             }
 
             // 2) R−T 过期项：GET item → 删文件 → 删 item；损坏 JSON 只删 item（可能孤儿）
-            for (item in scan.items.filter { it.id !in tombIds }) {
+            for (item in scan.items.filter { it.id !in tombIds && UlidClock.isExpired(it.id) }) {
                 if (budget <= 0) break
                 budget--
                 val itemPath = RemotePaths.messagePath(month, item.id)
-                val (res, content) = dav().getBytes(itemPath, Limits.MAX_JSON_BYTES)
-                if (res.status == DavStatus.NOT_FOUND) {
-                    dav().delete(RemotePaths.tombstonePath(month, item.id))
-                    processed++
+                val (res, content) = client.getBytes(itemPath, Limits.MAX_JSON_BYTES)
+                if (res.status == DavStatus.NOT_FOUND) continue
+                if (!res.ok || content == null) {
+                    failed++
                     continue
                 }
-                if (!res.ok || content == null) continue
                 val parsed = MessageJson.parse(content, item.id, maxFileBytes())
                 if (parsed.ok && parsed.message != null) {
                     var allDeleted = true
                     for (f in parsed.message.files) {
-                        if (!dav().delete(RemotePaths.filePath(f.id)).ok) allDeleted = false
+                        if (!client.delete(RemotePaths.filePath(f.id)).ok) allDeleted = false
                     }
-                    if (allDeleted) {
-                        dav().delete(itemPath)
-                        processed++
+                    if (!allDeleted) {
+                        failed++
+                        continue
                     }
-                } else {
-                    dav().delete(itemPath)
-                    processed++
                 }
+                if (client.delete(itemPath).ok) processed++ else failed++
             }
 
             month = UlidClock.previousMonth(month)
         }
 
-        if (!scanError) {
+        if (!scanError && failed == 0) {
             db.metaDao().upsert(
                 MetaEntity(SyncCoordinator.K_LAST_MAINTENANCE, nowUtcString()),
             )
         }
-        return MaintainOutcome(processed, scanError)
+        return MaintainOutcome(processed, scanError, failed)
     }
 }
 
@@ -544,6 +614,7 @@ class StartupRecovery(
     suspend fun recover(): Int {
         val jobs = db.jobDao().recoverUploading(nowUtcString())
         db.fileDao().setStateBulkAllUploading(FileStates.PENDING)
+        db.fileDao().recoverDownloads()
         return jobs
     }
 
@@ -551,14 +622,12 @@ class StartupRecovery(
     suspend fun localCleanup(): Int {
         val nowMs = System.currentTimeMillis()
         val cutoffMonth = UlidClock.expiryMonth(nowMs)
-        val cutoffMs = nowMs - UlidClock.RETENTION_DAYS * 24L * 3600 * 1000
         var removed = 0
 
         for (id in db.messageDao().idsInMonthsUpTo(cutoffMonth)) {
             // Pending/retry/failed shares remain recoverable even past message retention.
             if (db.jobDao().getById(id) != null) continue
-            val ts = com.minidrop.app.core.Ulid.timestampMs(id)
-            if (ts != null && ts < cutoffMs) {
+            if (UlidClock.isExpired(id, nowMs)) {
                 val files = db.fileDao().getByMessage(id)
                 db.messageDao().delete(id) // 外键级联 files/jobs
                 for (f in files) f.cachePath?.let { p -> try { File(p).delete() } catch (_: Exception) {} }

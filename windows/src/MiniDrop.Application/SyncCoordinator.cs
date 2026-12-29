@@ -6,12 +6,17 @@ using MiniDrop.WebDav;
 
 namespace MiniDrop.Application;
 
-public sealed record RefreshOutcome(int Added, int Failed, bool ScanError)
+public sealed record RefreshOutcome(int Added, int Failed, string? ScanErrorCode)
 {
+    public bool ScanError => ScanErrorCode is not null;
     public bool Success => !ScanError && Failed == 0;
 }
 
-public sealed record LoadOlderOutcome(int Added, int Failed, bool NoMore, bool ScanError);
+public sealed record LoadOlderOutcome(int Added, IReadOnlySet<string> RetryIds, bool NoMore, string? ScanErrorCode)
+{
+    public int Failed => RetryIds.Count;
+    public bool ScanError => ScanErrorCode is not null;
+}
 
 /// <summary>月份扫描中的远端条目（文件名已校验为合法 ULID）。</summary>
 public sealed record RemoteRef(string Id, string Signature);
@@ -82,9 +87,8 @@ public sealed class SyncCoordinator(
                 : null;
 
             var selected = new List<RemoteRef>();
-            var scanError = false;
+            string? scanErrorCode = null;
             var month = UlidClock.CurrentUtcMonth(now);
-            var scannedMonths = new List<string>();
 
             for (var back = 0; back < MaxMonthsBack && selected.Count < WindowSize; back++)
             {
@@ -92,12 +96,11 @@ public sealed class SyncCoordinator(
                 try
                 {
                     scan = await ScanMonthAsync(month, ct).ConfigureAwait(false);
-                    scannedMonths.Add(month);
                 }
                 catch (SyncException e)
                 {
                     log.Warn("refresh", $"scan failed month={month} code={e.ErrorCode}");
-                    scanError = true;
+                    scanErrorCode = e.ErrorCode;
                     break;
                 }
 
@@ -105,7 +108,7 @@ public sealed class SyncCoordinator(
 
                 var tombIds = scan.TombstoneIds;
                 var visible = scan.Items
-                    .Where(i => !tombIds.Contains(i.Id))
+                    .Where(i => !tombIds.Contains(i.Id) && !UlidClock.IsExpired(i.Id, DateTimeOffset.UtcNow))
                     .OrderByDescending(i => i.Id, StringComparer.Ordinal)
                     .ToList();
 
@@ -129,18 +132,22 @@ public sealed class SyncCoordinator(
                 month = prev;
             }
 
-            var (added, failed) = await FetchSelectedAsync(selected, ct).ConfigureAwait(false);
+            // 新窗口和已接收的历史没有交集时，加载更早需先补两者之间的记录。
+            if (initialized && selected.Count == WindowSize && _messages.Get(selected[^1].Id)?.Dir != Direction.In)
+                _meta.Set(MetaDao.HistoryGapBeforeId, selected[^1].Id);
+
+            var (added, failedIds) = await FetchSelectedAsync(selected, ct).ConfigureAwait(false);
 
             // 游标：首次初始化指向已检查窗口的边界；刷新发现更新消息时不移动旧游标
-            if (!initialized)
+            if (!initialized && scanErrorCode is null)
             {
                 if (selected.Count > 0)
                 {
                     var oldest = selected[^1].Id;
                     _meta.Set(MetaDao.HistoryCursorMonth, UlidClock.MonthOf(oldest));
-                    _meta.Set(MetaDao.HistoryCursorBeforeId, selected.Select(s => s.Id).Min());
+                    _meta.Set(MetaDao.HistoryCursorBeforeId, oldest);
                 }
-                else if (!scanError)
+                else
                 {
                     _meta.Set(MetaDao.HistoryCursorMonth, UlidClock.CurrentUtcMonth(now));
                     _meta.Set(MetaDao.HistoryCursorBeforeId, null);
@@ -148,13 +155,13 @@ public sealed class SyncCoordinator(
                 _meta.Set(MetaDao.HistoryInitialized, "1");
             }
 
-            if (!scanError)
-                _meta.Set(MetaDao.LastManualRefreshAt, now.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"));
+            if (scanErrorCode is null)
+                _meta.Set(MetaDao.LastManualRefreshAt, JobDao.FormatUtc(now));
 
             // 刷新完成后的受限远端维护（距上次 > 7 天）
             try
             {
-                if (Maintenance is not null)
+                if (scanErrorCode is null && failedIds.Count == 0 && Maintenance is not null)
                     await Maintenance.MaybeRunAfterRefreshAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -166,30 +173,37 @@ public sealed class SyncCoordinator(
                 // 维护失败不影响刷新结果
             }
 
-            return new RefreshOutcome(added, failed, scanError);
+            return new RefreshOutcome(added, failedIds.Count, scanErrorCode);
         }, ct);
 
-    public Task<LoadOlderOutcome> LoadOlderAsync(CancellationToken ct) =>
+    public Task<LoadOlderOutcome> LoadOlderAsync(CancellationToken ct, IReadOnlySet<string>? retryIds = null) =>
         mutex.RunAsync("load_older", async ct =>
         {
             if (_meta.Get(MetaDao.HistoryInitialized) != "1")
-                return new LoadOlderOutcome(0, 0, NoMore: true, ScanError: false);
+                return new LoadOlderOutcome(0, new HashSet<string>(), NoMore: true, ScanErrorCode: null);
 
-            var month = _meta.Get(MetaDao.HistoryCursorMonth);
+            var retryMonths = retryIds?.Select(UlidClock.MonthOf).Distinct().OrderDescending(StringComparer.Ordinal).ToArray();
+            var gap = _meta.Get(MetaDao.HistoryGapBeforeId);
+            var month = !string.IsNullOrEmpty(gap) ? UlidClock.MonthOf(gap) : _meta.Get(MetaDao.HistoryCursorMonth);
             if (string.IsNullOrEmpty(month))
                 month = UlidClock.CurrentUtcMonth(DateTimeOffset.UtcNow);
-            var before = _meta.Get(MetaDao.HistoryCursorBeforeId);
+            var before = !string.IsNullOrEmpty(gap) ? gap : _meta.Get(MetaDao.HistoryCursorBeforeId);
             if (string.IsNullOrEmpty(before))
                 before = null; // meta.value NOT NULL：空游标以空串存储
             var cutoffMonth = UlidClock.ExpiryMonth(DateTimeOffset.UtcNow);
 
             var selected = new List<RemoteRef>();
-            var scanError = false;
+            string? scanErrorCode = null;
             var noMore = false;
             var emptyMonths = 0;
 
             for (var back = 0; back < MaxMonthsBack && selected.Count < WindowSize; back++)
             {
+                if (retryMonths is not null)
+                {
+                    if (back >= retryMonths.Length) break;
+                    month = retryMonths[back];
+                }
                 if (UlidClock.CompareMonths(month, cutoffMonth) < 0)
                 {
                     noMore = true;
@@ -201,18 +215,20 @@ public sealed class SyncCoordinator(
                 {
                     scan = await ScanMonthAsync(month, ct).ConfigureAwait(false);
                 }
-                catch (SyncException)
+                catch (SyncException e)
                 {
-                    scanError = true;
+                    if (retryIds is not null) return new LoadOlderOutcome(0, retryIds, false, e.ErrorCode);
+                    scanErrorCode = e.ErrorCode;
                     break;
                 }
 
                 await ProcessTombstonesAsync(month, scan, ConvergeBatch, ct).ConfigureAwait(false);
 
                 var tombIds = scan.TombstoneIds;
+                var local = _messages.IdsByMonth(month).ToHashSet();
                 var candidates = scan.Items
-                    .Where(i => !tombIds.Contains(i.Id))
-                    .Where(i => before is null || string.CompareOrdinal(i.Id, before) < 0)
+                    .Where(i => !local.Contains(i.Id) && !tombIds.Contains(i.Id) && !UlidClock.IsExpired(i.Id, DateTimeOffset.UtcNow))
+                    .Where(i => retryIds?.Contains(i.Id) ?? (before is null || string.CompareOrdinal(i.Id, before) < 0))
                     .OrderByDescending(i => i.Id, StringComparer.Ordinal)
                     .ToList();
 
@@ -224,10 +240,11 @@ public sealed class SyncCoordinator(
                     taken++;
                 }
 
+                if (retryIds is not null) continue;
                 if (taken < candidates.Count || (taken > 0 && selected.Count >= WindowSize))
                 {
                     // 该月未耗尽：游标停在已选边界
-                    before = selected.Select(s => s.Id).Min();
+                    before = selected[^1].Id;
                 }
                 else
                 {
@@ -246,15 +263,16 @@ public sealed class SyncCoordinator(
                 }
             }
 
-            if (selected.Count > 0)
-                before = selected.Select(s => s.Id).Min();
+            // 正常翻页始终前移游标。手动重试只补缺失项，不改变下一页的位置。
+            if (retryIds is null)
+            {
+                _meta.Set(MetaDao.HistoryCursorMonth, month);
+                _meta.Set(MetaDao.HistoryCursorBeforeId, before);
+                if (!string.IsNullOrEmpty(gap)) _meta.Set(MetaDao.HistoryGapBeforeId, null);
+            }
 
-            // 无论 GET 成败都前移扫描边界；这里持久化新游标
-            _meta.Set(MetaDao.HistoryCursorMonth, month);
-            _meta.Set(MetaDao.HistoryCursorBeforeId, before);
-
-            var (added, failed) = await FetchSelectedAsync(selected, ct).ConfigureAwait(false);
-            return new LoadOlderOutcome(added, failed, noMore && added == 0, scanError);
+            var (added, failedIds) = await FetchSelectedAsync(selected, ct).ConfigureAwait(false);
+            return new LoadOlderOutcome(added, failedIds, noMore && added == 0 && retryIds is null, scanErrorCode);
         }, ct);
 
     // ---------- 原语 ----------
@@ -271,7 +289,8 @@ public sealed class SyncCoordinator(
 
     private async Task<List<RemoteRef>> ScanDirAsync(string dir, CancellationToken ct)
     {
-        var (result, raw) = await dav().PropfindDirAsync(dir).ConfigureAwait(false);
+        using var client = dav();
+        var (result, raw) = await client.PropfindDirAsync(dir).ConfigureAwait(false);
         if (!result.Ok && result.Status != DavStatus.NotFound)
             throw new SyncException(ErrorClassifier.ToErrorCode(result), result.Detail);
         // 目录不存在按空集合处理
@@ -302,6 +321,7 @@ public sealed class SyncCoordinator(
     {
         // 本地：ID 命中墓碑 → 删除本地行
         var tombIds = scan.TombstoneIds;
+        if (tombIds.Count == 0) return;
         foreach (var localId in _messages.IdsByMonth(month))
         {
             if (tombIds.Contains(localId))
@@ -322,7 +342,7 @@ public sealed class SyncCoordinator(
     /// </summary>
     public async Task<bool> ConvergeAsync(string month, string id, CancellationToken ct)
     {
-        var client = dav();
+        using var client = dav();
         var itemPath = RemotePaths.MessagePath(month, id);
         var (res, content) = await client.GetBytesAsync(itemPath, Limits.MaxJsonBytes).ConfigureAwait(false);
 
@@ -355,26 +375,15 @@ public sealed class SyncCoordinator(
     {
         var files = _files.GetByMessage(id);
         db.Write(tx => _messages.DeleteCascade(tx, id));
-        foreach (var f in files)
-        {
-            try
-            {
-                if (f.CachePath is not null && File.Exists(f.CachePath))
-                    File.Delete(f.CachePath);
-            }
-            catch
-            {
-                // 缓存清理失败不影响删除语义
-            }
-        }
+        foreach (var f in files) DownloadService.RemoveUnchangedCopy(f);
     }
 
     /// <summary>对选中项 GET 缺失 JSON：跳过本地已有与 quarantine；结果入库。</summary>
-    private async Task<(int Added, int Failed)> FetchSelectedAsync(IReadOnlyList<RemoteRef> selected, CancellationToken ct)
+    private async Task<(int Added, HashSet<string> FailedIds)> FetchSelectedAsync(IReadOnlyList<RemoteRef> selected, CancellationToken ct)
     {
         var added = 0;
-        var failed = 0;
-        var client = dav();
+        var failedIds = new HashSet<string>();
+        using var client = dav();
         var maxFile = options().MaxFileBytes;
 
         foreach (var sel in selected)
@@ -391,7 +400,7 @@ public sealed class SyncCoordinator(
             var (res, content) = await client.GetBytesAsync(path, Limits.MaxJsonBytes).ConfigureAwait(false);
             if (!res.Ok)
             {
-                failed++;
+                failedIds.Add(sel.Id);
                 continue;
             }
             if (content is null)
@@ -411,7 +420,7 @@ public sealed class SyncCoordinator(
             _rejected.Remove(path);
             added++;
         }
-        return (added, failed);
+        return (added, failedIds);
     }
 
     /// <summary>接收入库：messages + files 单事务；主键冲突收敛。</summary>
@@ -423,7 +432,7 @@ public sealed class SyncCoordinator(
         {
             _messages.Insert(tx, new MessageRow(
                 m.Id, month, m.DeviceId, m.DeviceName,
-                m.CreatedAt.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"),
+                JobDao.FormatUtc(m.CreatedAt),
                 m.Text, Direction.In, now));
             var idx = 0;
             foreach (var f in m.Files)

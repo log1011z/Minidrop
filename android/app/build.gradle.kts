@@ -38,6 +38,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+        }
         release {
             // R8 代码收缩 + 资源收缩：未引用的框架代码/图标全部移除
             isMinifyEnabled = true

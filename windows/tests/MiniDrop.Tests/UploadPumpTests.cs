@@ -9,6 +9,24 @@ public class UploadPumpTests : IDisposable
     private readonly AppHarness _h = new();
 
     [Fact]
+    public async Task DatasetSwitchPreventsClaimUntilOldQueueIsCleared()
+    {
+        var send = await _h.Send.EnqueueTextAsync("旧账号的投递");
+        Task<int>? drain = null;
+
+        Assert.True(_h.Pump.TrySwitchDataset(() =>
+        {
+            drain = _h.Pump.DrainAsync(CancellationToken.None);
+            Assert.False(drain.IsCompleted);
+            Assert.False(_h.Pump.TrySwitchDataset(() => Assert.Fail("不能重复进入")));
+            _h.Messages.Delete(null, send.MessageId!);
+        }));
+
+        Assert.Equal(0, await drain!);
+        Assert.Empty(_h.Server.SnapshotRequests());
+    }
+
+    [Fact]
     public async Task TextMessage_PublishesJson_AndDeletesJob()
     {
         var send = await _h.Send.EnqueueTextAsync("第一条");
@@ -26,6 +44,23 @@ public class UploadPumpTests : IDisposable
         var parsed = MessageJson.Parse(stored!, id);
         Assert.True(parsed.Ok, parsed.Reason);
         Assert.Equal("第一条", parsed.Message!.Text);
+    }
+
+    [Fact]
+    public async Task PutNotAllowed_MustNotDiscardUnpublishedMessage()
+    {
+        var send = await _h.Send.EnqueueTextAsync("没有写入权限");
+        var id = send.MessageId!;
+        var path = $"/MiniDrop/items/{UlidClock.MonthOf(id)}/{id}.json";
+        var failed = 0;
+        _h.Pump.UploadFailed += () => failed++;
+        _h.Server.FailNext("PUT", 405, 1, path);
+
+        await _h.Pump.DrainAsync(CancellationToken.None);
+
+        Assert.Null(_h.Server.GetFile(path));
+        Assert.Equal(1, failed);
+        Assert.Equal(JobState.Failed, _h.Jobs.Get(id)!.State);
     }
 
     [Fact]
@@ -180,20 +215,33 @@ public class UploadPumpTests : IDisposable
         var job = _h.Jobs.Get(id)!;
         Assert.Equal(JobState.Failed, job.State);
         Assert.Equal(ErrorCodes.SourceChanged, job.ErrorCode);
+        Assert.Contains("a.bin", job.ErrorMessage);
     }
 
     [Fact]
-    public async Task SourceMissing_FailsJob()
+    public async Task SourceMissing_NamesAffectedAttachment_AndRestoringResumesUpload()
     {
-        var path = _h.MakeTempFile("a.bin", AppHarness.Bytes(8));
-        var send = await _h.Send.EnqueueFilesAsync([path]);
+        var first = _h.MakeTempFile("a.bin", AppHarness.Bytes(8));
+        var path = _h.MakeTempFile("报价清单.pdf", AppHarness.Bytes(9));
+        var send = await _h.Send.EnqueueFilesAsync([first, path]);
         var id = send.MessageId!;
-        File.Delete(path);
+        File.Move(path, path + ".moved");
 
         await _h.Pump.DrainAsync(CancellationToken.None);
         var job = _h.Jobs.Get(id)!;
         Assert.Equal(JobState.Failed, job.State);
         Assert.Equal(ErrorCodes.SourceMissing, job.ErrorCode);
+        Assert.Contains("报价清单.pdf", job.ErrorMessage);
+        Assert.DoesNotContain("a.bin", job.ErrorMessage);
+        Assert.Equal(1, _h.Server.CountRequests("PUT /MiniDrop/files/"));
+        Assert.Equal(0, _h.Server.CountRequests("PUT /MiniDrop/items/"));
+
+        File.Move(path + ".moved", path);
+        Assert.True(_h.Jobs.Requeue(id));
+        await _h.Pump.DrainAsync(CancellationToken.None);
+        Assert.Null(_h.Jobs.Get(id));
+        Assert.Equal(2, _h.Server.CountRequests("PUT /MiniDrop/files/"));
+        Assert.Equal(1, _h.Server.CountRequests("PUT /MiniDrop/items/"));
     }
 
     [Fact]

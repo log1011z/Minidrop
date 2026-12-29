@@ -13,6 +13,7 @@ out/
 *.ldf
 TestResults/
 [Dd]ebug/
+!android/app/src/debug/
 [Rr]elease/
 x64/
 x86/

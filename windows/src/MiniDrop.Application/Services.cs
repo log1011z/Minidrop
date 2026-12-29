@@ -4,7 +4,7 @@ using MiniDrop.WebDav;
 
 namespace MiniDrop.Application;
 
-public sealed record MaintainOutcome(int Processed, bool ScanError);
+public sealed record MaintainOutcome(int Processed, bool ScanError, int Failed);
 
 /// <summary>
 /// 远端维护（§12）：无后台定时器；设置页手动触发，或刷新完成后 > 7 天受限执行。
@@ -22,7 +22,6 @@ public sealed class MaintenanceService(
     private const int MonthsPerRun = 12; // 从 90 天边界月份向深回溯的月数上限（§12.3 "及更老"）
 
     private readonly MetaDao _meta = new(db);
-    private readonly RejectedDao _rejected = new(db);
 
     /// <summary>刷新完成后的受限维护（已在刷新互斥作用域内调用，不再取锁）。</summary>
     public async Task MaybeRunAfterRefreshAsync(CancellationToken ct)
@@ -50,7 +49,8 @@ public sealed class MaintenanceService(
         var budget = MaxProcessPerRun;
         var processed = 0;
         var scanError = false;
-        var client = dav();
+        var failed = 0;
+        using var client = dav();
 
         var month = cutoffMonth;
         for (var i = 0; i < MonthsPerRun && budget > 0; i++)
@@ -76,26 +76,24 @@ public sealed class MaintenanceService(
                 ct.ThrowIfCancellationRequested();
                 if (await coordinator.ConvergeAsync(month, item.Id, ct).ConfigureAwait(false))
                     processed++;
+                else failed++;
                 budget--;
             }
 
             // 2) R−T 且 ULID 已过期：GET item → 删文件 → 删 item；损坏 JSON 只删 item（可能孤儿）
-            foreach (var item in scan.Items.Where(x => !tombIds.Contains(x.Id)))
+            foreach (var item in scan.Items.Where(x => !tombIds.Contains(x.Id) && UlidClock.IsExpired(x.Id, now)))
             {
                 if (budget <= 0) break;
                 ct.ThrowIfCancellationRequested();
                 budget--;
                 var itemPath = RemotePaths.MessagePath(month, item.Id);
                 var (res, content) = await client.GetBytesAsync(itemPath, Limits.MaxJsonBytes).ConfigureAwait(false);
-                if (res.Status == DavStatus.NotFound)
+                if (res.Status == DavStatus.NotFound) continue;
+                if (!res.Ok || content is null)
                 {
-                    // item 已消失：过期墓碑可删除
-                    await client.DeleteAsync(RemotePaths.TombstonePath(month, item.Id)).ConfigureAwait(false);
-                    processed++;
+                    failed++;
                     continue;
                 }
-                if (!res.Ok || content is null)
-                    continue;
 
                 var parsed = MessageJson.Parse(content, item.Id, options().MaxFileBytes);
                 if (parsed.Ok && parsed.Message is not null)
@@ -106,23 +104,20 @@ public sealed class MaintenanceService(
                         var del = await client.DeleteAsync(RemotePaths.FilePath(f.Id)).ConfigureAwait(false);
                         if (!del.Ok) allDeleted = false;
                     }
-                    if (allDeleted)
+                    if (!allDeleted)
                     {
-                        await client.DeleteAsync(itemPath).ConfigureAwait(false);
-                        processed++;
+                        failed++;
+                        continue;
                     }
                 }
-                else
-                {
-                    // 损坏 JSON：无法得知文件引用，只删过期 item
-                    await client.DeleteAsync(itemPath).ConfigureAwait(false);
-                    processed++;
-                    log.Warn("maintain", "possible orphan file (corrupt item json)");
-                }
+                else log.Warn("maintain", "possible orphan file (corrupt item json)");
+
+                if ((await client.DeleteAsync(itemPath).ConfigureAwait(false)).Ok) processed++;
+                else failed++;
             }
 
             // 3) 孤儿墓碑（R 中无对应 item）：item 不存在才可删
-            foreach (var t in scan.Tombstones.Where(x => !scan.Items.Any(it => it.Id == x.Id)))
+            foreach (var t in scan.Tombstones.Where(x => UlidClock.IsExpired(x.Id, now) && !scan.Items.Any(it => it.Id == x.Id)))
             {
                 if (budget <= 0) break;
                 ct.ThrowIfCancellationRequested();
@@ -130,17 +125,19 @@ public sealed class MaintenanceService(
                 var (res, _) = await client.GetBytesAsync(RemotePaths.MessagePath(month, t.Id), Limits.MaxJsonBytes).ConfigureAwait(false);
                 if (res.Status == DavStatus.NotFound)
                 {
-                    await client.DeleteAsync(RemotePaths.TombstonePath(month, t.Id)).ConfigureAwait(false);
-                    processed++;
+                    var del = await client.DeleteAsync(RemotePaths.TombstonePath(month, t.Id)).ConfigureAwait(false);
+                    if (del.Ok) processed++;
+                    else failed++;
                 }
+                else if (!res.Ok) failed++;
             }
 
             month = UlidClock.PreviousMonth(month);
         }
 
-        if (!scanError)
-            _meta.Set(MetaDao.LastRemoteMaintenanceAt, now.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"));
-        return new MaintainOutcome(processed, scanError);
+        if (!scanError && failed == 0)
+            _meta.Set(MetaDao.LastRemoteMaintenanceAt, JobDao.FormatUtc(now));
+        return new MaintainOutcome(processed, scanError, failed);
     }
 }
 
@@ -159,7 +156,7 @@ public sealed class DeleteService(
 
     public sealed record DeleteResult(bool Ok, string? ErrorText);
 
-    public async Task<DeleteResult> DeleteAsync(string messageId, CancellationToken ct)
+    public async Task<DeleteResult> DeleteAsync(string messageId, CancellationToken ct, bool localOnly = false)
     {
         var msg = _messages.Get(messageId);
         if (msg is null)
@@ -189,13 +186,17 @@ public sealed class DeleteService(
                     await Task.Delay(100, ct).ConfigureAwait(false);
                 }
             }
-            coordinator.DeleteLocalMessage(messageId);
+            if (!_messages.DeleteUnpublished(messageId))
+                return new DeleteResult(false, "投递状态已改变，请重新确认删除");
             log.Info("delete", "deleted unpublished message locally");
             return new DeleteResult(true, null);
         }
 
+        if (localOnly) return new DeleteResult(false, "投递状态已改变，请重新确认删除");
+
         // 3) PUT 墓碑 = 删除 commit（墓碑月份目录惰性创建）
-        var mkTomb = await dav().EnsureDirectoryAsync(RemotePaths.TombstonesMonthDir(msg.RemoteMonth)).ConfigureAwait(false);
+        using var client = dav();
+        var mkTomb = await client.EnsureDirectoryAsync(RemotePaths.TombstonesMonthDir(msg.RemoteMonth)).ConfigureAwait(false);
         if (!mkTomb.Ok)
         {
             log.Warn("delete", $"tombstone dir failed status={mkTomb.Status}");
@@ -203,7 +204,7 @@ public sealed class DeleteService(
         }
         var tombstone = MessageJson.SerializeTombstone(
             msg.Id, DateTimeOffset.UtcNow, opt.DeviceId.ToString("D"));
-        var put = await dav().PutAsync(RemotePaths.TombstonePath(msg.RemoteMonth, msg.Id),
+        var put = await client.PutAsync(RemotePaths.TombstonePath(msg.RemoteMonth, msg.Id),
             tombstone, "application/json").ConfigureAwait(false);
         if (!put.Ok)
         {
@@ -215,7 +216,6 @@ public sealed class DeleteService(
         coordinator.DeleteLocalMessage(messageId);
 
         // 4) DELETE 文件（404 视为成功）
-        var client = dav();
         var allFilesOk = true;
         foreach (var f in fileRows)
         {
@@ -246,19 +246,23 @@ public sealed class DownloadService(
 
     public enum DownloadStep { AlreadyCached, Completed, Failed }
 
-    public async Task<(DownloadStep Step, string? ErrorText)> DownloadAsync(string fileId, CancellationToken ct)
+    public readonly record struct DownloadResult(DownloadStep Step, string? ErrorText)
+    {
+        public DavStatus? RemoteStatus { get; init; }
+    }
+
+    public async Task<DownloadResult> DownloadAsync(string fileId, CancellationToken ct, IProgress<long>? progress = null)
     {
         var file = _files.Get(fileId);
         if (file is null)
-            return (DownloadStep.Failed, "文件不存在");
+            return new(DownloadStep.Failed, "文件不存在");
 
-        if (file.State == FileStates.Cached && file.CachePath is not null && File.Exists(file.CachePath))
-            return (DownloadStep.AlreadyCached, null);
+        if (HasCachedCopy(file))
+            return new(DownloadStep.AlreadyCached, null);
 
         var dir = options().DownloadDir;
         if (string.IsNullOrEmpty(dir))
-            return (DownloadStep.Failed, "未设置下载目录");
-        Directory.CreateDirectory(dir);
+            return new(DownloadStep.Failed, "未设置下载目录");
 
         var partPath = Path.Combine(dir, file.FileId + ".part");
         transfers.CancelDownload(fileId);
@@ -266,10 +270,12 @@ public sealed class DownloadService(
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, regCt);
         try
         {
+            Directory.CreateDirectory(dir);
             _files.SetState(fileId, FileStates.Downloading);
             await using var part = File.Create(partPath);
-            var result = await dav().GetStreamAsync(
-                RemotePaths.FilePath(file.FileId), part, file.Size, null, linked.Token).ConfigureAwait(false);
+            using var client = dav();
+            var result = await client.GetStreamAsync(
+                RemotePaths.FilePath(file.FileId), part, file.Size, progress, linked.Token).ConfigureAwait(false);
             await part.FlushAsync(linked.Token).ConfigureAwait(false);
             part.Close();
 
@@ -277,7 +283,17 @@ public sealed class DownloadService(
             {
                 Cleanup(partPath);
                 _files.SetState(fileId, FileStates.Failed);
-                return (DownloadStep.Failed, "下载失败，请重试");
+                var reason = result.Status switch
+                {
+                    DavStatus.AuthError => "账号或应用密码不可用",
+                    DavStatus.NotFound => "云端找不到附件，请刷新投递箱",
+                    DavStatus.RateLimited => "下载请求过于频繁，请稍后再试",
+                    DavStatus.QuotaError => "账户空间或流量不足",
+                    DavStatus.ServerError => "服务器暂时不可用，请稍后重试",
+                    DavStatus.NetworkError => "下载中断，请检查网络后重试",
+                    _ => "下载失败，请重试",
+                };
+                return new(DownloadStep.Failed, reason) { RemoteStatus = result.Status };
             }
 
             // 校验 size 与 sha256
@@ -286,7 +302,7 @@ public sealed class DownloadService(
             {
                 Cleanup(partPath);
                 _files.SetState(fileId, FileStates.Failed);
-                return (DownloadStep.Failed, "文件校验失败，请重试");
+                return new(DownloadStep.Failed, "文件校验失败，请重试");
             }
             if (file.Sha256 is not null)
             {
@@ -295,26 +311,27 @@ public sealed class DownloadService(
                 {
                     Cleanup(partPath);
                     _files.SetState(fileId, FileStates.Failed);
-                    return (DownloadStep.Failed, "文件校验失败，请重试");
+                    return new(DownloadStep.Failed, "文件校验失败，请重试");
                 }
             }
 
+            linked.Token.ThrowIfCancellationRequested();
             var finalPath = MovePartToUniquePath(partPath, dir, file.Name);
-            _files.SetCachePath(fileId, finalPath, FileStates.Cached);
+            _files.SetCached(fileId, finalPath, fi.LastWriteTimeUtc.Ticks);
             log.Info("download", "cached");
-            return (DownloadStep.Completed, null);
+            return new(DownloadStep.Completed, null);
         }
         catch (OperationCanceledException)
         {
             Cleanup(partPath);
             _files.SetState(fileId, FileStates.Remote);
-            return (DownloadStep.Failed, null);
+            return new(DownloadStep.Failed, null);
         }
         catch (Exception)
         {
             Cleanup(partPath);
             _files.SetState(fileId, FileStates.Failed);
-            return (DownloadStep.Failed, "下载失败，请重试");
+            return new(DownloadStep.Failed, "下载失败，请重试");
         }
         finally
         {
@@ -322,10 +339,27 @@ public sealed class DownloadService(
         }
     }
 
-    /// <summary>cached 但文件丢失 → 回到 remote。</summary>
+    public static bool HasCachedCopy(FileRow file)
+    {
+        if (file.State != FileStates.Cached || file.CachePath is null) return false;
+        var info = new FileInfo(file.CachePath);
+        return info.Exists && info.Length == file.Size &&
+            (file.CacheModifiedAt is null || info.LastWriteTimeUtc.Ticks == file.CacheModifiedAt);
+    }
+
+    // 编辑过的下载件和旧版未记录修改时间的文件保留在本机。
+    internal static void RemoveUnchangedCopy(FileRow file)
+    {
+        if (file.CacheModifiedAt is null) return;
+        try { if (HasCachedCopy(file)) File.Delete(file.CachePath!); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>下载件移走或修改后，允许重新下载原件。</summary>
     public bool EnsureCacheConsistency(FileRow file)
     {
-        if (file.State == FileStates.Cached && (file.CachePath is null || !File.Exists(file.CachePath)))
+        if (file.State == FileStates.Cached && !HasCachedCopy(file))
         {
             _files.SetState(file.FileId, FileStates.Remote);
             return true;
@@ -426,14 +460,7 @@ public sealed class StartupRecovery(Database db, Func<AppOptions> options)
     public int Recover()
     {
         var n = _jobs.RecoverUploading();
-        foreach (var id in AllMessageIds())
-        {
-            foreach (var f in _files.GetByMessage(id))
-            {
-                if (f.State == FileStates.Uploading)
-                    _files.SetState(f.FileId, FileStates.Pending);
-            }
-        }
+        _files.RecoverTransfers();
         return n;
     }
 
@@ -442,20 +469,14 @@ public sealed class StartupRecovery(Database db, Func<AppOptions> options)
     {
         var removed = 0;
         var cutoffMonth = UlidClock.ExpiryMonth(now);
-        var cutoffMs = now.ToUnixTimeMilliseconds() - UlidClock.RetentionDays * 24L * 3600 * 1000;
 
         foreach (var id in _messages.IdsInMonthsUpTo(cutoffMonth))
         {
-            if (Ulid.TryGetTimestampMs(id, out var ts) && ts < cutoffMs)
+            if (UlidClock.IsExpired(id, now) && _jobs.Get(id) is null)
             {
                 var files = _files.GetByMessage(id);
                 db.Write(tx => _messages.DeleteCascade(tx, id));
-                foreach (var f in files)
-                {
-                    if (f.Dir == Direction.In && f.CachePath is not null)
-                        TryDelete(f.CachePath);
-                    // 不删除 Windows source_path
-                }
+                foreach (var f in files) DownloadService.RemoveUnchangedCopy(f);
                 removed++;
             }
         }
@@ -467,7 +488,8 @@ public sealed class StartupRecovery(Database db, Func<AppOptions> options)
             {
                 try
                 {
-                    if (File.GetLastWriteTimeUtc(part) < now.UtcDateTime - TimeSpan.FromHours(48))
+                    if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(part), "D", out _) &&
+                        File.GetLastWriteTimeUtc(part) < now.UtcDateTime - TimeSpan.FromHours(48))
                         File.Delete(part);
                 }
                 catch { }
@@ -476,21 +498,4 @@ public sealed class StartupRecovery(Database db, Func<AppOptions> options)
         return removed;
     }
 
-    private IReadOnlyList<string> AllMessageIds()
-    {
-        var list = new List<string>();
-        for (var offset = 0; ; offset += 500)
-        {
-            var page = _messages.TimelinePage(500, offset);
-            if (page.Count == 0) break;
-            list.AddRange(page.Select(p => p.Message.Id));
-            if (page.Count < 500) break;
-        }
-        return list;
-    }
-
-    private static void TryDelete(string path)
-    {
-        try { if (File.Exists(path)) File.Delete(path); } catch { }
-    }
 }

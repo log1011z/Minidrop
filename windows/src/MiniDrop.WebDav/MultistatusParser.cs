@@ -15,7 +15,7 @@ public sealed class PropfindPager
     public bool WarnedIncomplete { get; internal set; }
 
     /// <summary>从一页响应的 responsedescription 中提取下一页链接（相对或绝对）；无则返回 null。</summary>
-    public string? ExtractNextLink(string? responseDescription)
+    public static string? ExtractNextLink(string? responseDescription)
     {
         if (string.IsNullOrEmpty(responseDescription))
             return null;
@@ -24,7 +24,7 @@ public sealed class PropfindPager
         {
             // 也可能是纯 URL 文本
             var t = responseDescription.Trim();
-            return t.StartsWith("http", StringComparison.OrdinalIgnoreCase) || t.StartsWith('/') ? t : null;
+            return t.StartsWith("http", StringComparison.OrdinalIgnoreCase) || t.StartsWith('/') || t.StartsWith('?') ? t : null;
         }
         var start = idx + 6;
         var end = responseDescription.IndexOf('"', start);
@@ -35,12 +35,20 @@ public sealed class PropfindPager
 /// <summary>multistatus 解析：以本地名匹配，容忍命名空间前缀差异。</summary>
 public static class MultistatusParser
 {
-    public sealed record Page(IReadOnlyList<DavItem> Items, string? NextLinkDescription);
+    public sealed record Page(IReadOnlyList<DavItem> Items, string? NextLink);
+
+    private static string? ReadNextLink(XmlReader reader)
+    {
+        using var subtree = reader.ReadSubtree();
+        var description = System.Xml.Linq.XElement.Load(subtree);
+        var link = description.Descendants().FirstOrDefault(node => node.Name.LocalName == "a")?.Attribute("href");
+        return link?.Value ?? PropfindPager.ExtractNextLink(description.Value);
+    }
 
     public static Page Parse(Stream xmlStream)
     {
         var items = new List<DavItem>();
-        string? nextDesc = null;
+        string? nextLink = null;
 
         var settings = new XmlReaderSettings
         {
@@ -51,7 +59,7 @@ public static class MultistatusParser
         };
         using var reader = XmlReader.Create(xmlStream, settings);
 
-        string? href = null, etag = null, lastModified = null, length = null, respDesc = null;
+        string? href = null, etag = null, lastModified = null, length = null, responseLink = null;
         bool isCollection = false, inResponse = false;
 
         while (reader.Read())
@@ -62,7 +70,7 @@ public static class MultistatusParser
                 if (name == "response")
                 {
                     inResponse = true;
-                    href = etag = lastModified = length = respDesc = null;
+                    href = etag = lastModified = length = responseLink = null;
                     isCollection = false;
                     continue;
                 }
@@ -70,7 +78,7 @@ public static class MultistatusParser
                 {
                     // multistatus 级的 responsedescription（部分服务器用于分页下一页）
                     if (name == "responsedescription" && !reader.IsEmptyElement)
-                        nextDesc ??= reader.ReadInnerXml();
+                        nextLink ??= ReadNextLink(reader);
                     continue;
                 }
 
@@ -85,19 +93,19 @@ public static class MultistatusParser
                 switch (name)
                 {
                     case "href":
-                        href = reader.ReadElementContentAsString();
+                        href = reader.ReadString();
                         break;
                     case "getetag":
-                        etag = reader.ReadElementContentAsString();
+                        etag = reader.ReadString();
                         break;
                     case "getlastmodified":
-                        lastModified = reader.ReadElementContentAsString();
+                        lastModified = reader.ReadString();
                         break;
                     case "getcontentlength":
-                        length = reader.ReadElementContentAsString();
+                        length = reader.ReadString();
                         break;
                     case "responsedescription":
-                        respDesc = reader.ReadInnerXml();
+                        responseLink = ReadNextLink(reader);
                         break;
                 }
             }
@@ -106,12 +114,12 @@ public static class MultistatusParser
                 inResponse = false;
                 if (href is not null && TryBuildItem(href, isCollection, etag, lastModified, length, out var item))
                     items.Add(item);
-                if (respDesc is not null)
-                    nextDesc ??= respDesc;
+                if (responseLink is not null)
+                    nextLink ??= responseLink;
             }
         }
 
-        return new Page(items, nextDesc);
+        return new Page(items, nextLink);
     }
 
     private static bool TryBuildItem(string href, bool isCollection, string? etag, string? lastModified, string? length, out DavItem item)

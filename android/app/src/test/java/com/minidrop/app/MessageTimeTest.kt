@@ -1,12 +1,28 @@
 package com.minidrop.app
 
 import com.minidrop.app.ui.formatMessageTime
+import com.minidrop.app.ui.retryHint
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.ZoneId
 import java.util.TimeZone
 
 class MessageTimeTest {
+    @Test fun retriesShowLocalTimeAndCrossMidnight() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val now = java.time.Instant.parse("2026-12-31T15:59:10Z").toEpochMilli()
+        assertEquals("预计 23:59:20 自动重试", retryHint(now + 10000, now, zone))
+        assertEquals("预计 01/01 00:00 自动重试", retryHint(now + 60000, now, zone))
+        assertEquals("等待重试", retryHint(now, now, zone))
+    }
+    @Test fun cardDateUsesTheLocalCalendarAcrossYearBoundaries() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val today = java.time.LocalDate.of(2027, 1, 1)
+        assertEquals("00:05", formatMessageTime("2026-12-31T16:05:00Z", zone, today))
+        assertEquals("昨天 23:55", formatMessageTime("2026-12-31T15:55:00Z", zone, today))
+        assertEquals("12/30 07:00", formatMessageTime("2026-12-29T23:00:00Z", zone, today))
+    }
+
     @Test fun utcTimestampDisplaysInShanghaiTime() {
         assertEquals("20:34", formatMessageTime("2026-10-03T12:34:56.789Z", ZoneId.of("Asia/Shanghai")))
     }

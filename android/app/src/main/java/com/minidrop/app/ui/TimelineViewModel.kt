@@ -1,15 +1,28 @@
 package com.minidrop.app.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.minidrop.app.MiniDropApp
+import com.minidrop.app.R
+import com.minidrop.app.core.Limits
+import com.minidrop.app.core.ErrorCodes
 import com.minidrop.app.core.FileStates
-import com.minidrop.app.data.db.FileEntity
 import com.minidrop.app.data.db.TimelineRow
+import com.minidrop.app.data.db.FileEntity
 import com.minidrop.app.sync.StagedFile
 import com.minidrop.app.sync.Staging
 import com.minidrop.app.sync.UploadPumpWorker
+import com.minidrop.app.sync.sourceIssue
+import com.minidrop.app.webdav.DavStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,66 +30,166 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
 
+enum class TimelineFilter(val title: String) {
+    ALL("全部"), TEXT("文字"), FILES("文件"), IMAGES("图片"), FAVORITES("收藏"), PENDING("待发")
+}
+
+internal fun transferError(code: String?) = when (code) {
+    ErrorCodes.AUTH -> "账号或应用密码不可用"
+    ErrorCodes.SOURCE_MISSING -> "原文件不存在或已移动"
+    ErrorCodes.SOURCE_CHANGED -> "原文件已更改，请重新添加"
+    ErrorCodes.FILE_TOO_LARGE -> "附件超过单文件上限"
+    ErrorCodes.QUOTA -> "账号空间或流量不足"
+    ErrorCodes.PROTOCOL -> "请检查 WebDAV 目录和访问权限"
+    ErrorCodes.RATE_LIMIT -> "请求过于频繁，请稍后再试"
+    ErrorCodes.SERVER -> "服务器暂时不可用"
+    else -> "请检查网络后重试"
+}
+
+internal data class SyncIssue(
+    val code: String?, val loadingOlder: Boolean, val retryIds: Set<String>? = null, val fileError: String? = null,
+) {
+    val needsSettings get() = code == ErrorCodes.AUTH || code == ErrorCodes.PROTOCOL
+    val actionText get() = if (needsSettings) "检查设置" else if (fileError != null) "刷新" else "重试"
+    val hint get() = fileError ?: if (code == null && retryIds != null) "${retryIds.size} 条历史投递暂时无法读取"
+        else (if (needsSettings) "" else if (loadingOlder) "加载失败，" else "刷新失败，") + transferError(code)
+}
+
+private const val PAGE_SIZE = 200
+
+private data class TimelineQuery(
+    val filter: TimelineFilter = TimelineFilter.ALL,
+    val query: String = "",
+    val limit: Int = PAGE_SIZE,
+)
+
 data class TimelineUiState(
     val timeline: List<TimelineRow> = emptyList(),
-    val filesByMessage: Map<String, List<FileEntity>> = emptyMap(),
-    val input: String = "",
+    val filter: TimelineFilter = TimelineFilter.ALL,
+    val query: String = "",
     val busy: Boolean = false,
     val sending: Boolean = false,
     val attachments: List<StagedFile> = emptyList(),
     val statusText: String = "",
     val configured: Boolean = false,
-    val canLoadOlder: Boolean = true,
+    val canLoadOlder: Boolean = false,
+    val moreLocal: Boolean = false,
 )
 
 class TimelineViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx get() = getApplication<MiniDropApp>()
 
-    private val input = MutableStateFlow("")
+    val input = TextFieldState()
     private val busy = MutableStateFlow(false)
     private val sending = MutableStateFlow(false)
     private val attachments = MutableStateFlow<List<StagedFile>>(emptyList())
+    private var pickJob: Job? = null
+    private val copyProgress = MutableStateFlow<String?>(null)
+    val pickingFiles: StateFlow<String?> = copyProgress
     private var cleared = false
     private val status = MutableStateFlow("")
-    private val configured = MutableStateFlow(false)
     private val canLoadOlder = MutableStateFlow(true)
+    private val issue = MutableStateFlow<SyncIssue?>(null)
+    internal val syncIssue: StateFlow<SyncIssue?> = issue
+    fun dismissSyncIssue() { issue.value = null }
 
-    private val timelineFlow = ctx.db.messageDao().timelineFlow(500)
-    private val filesFlow = ctx.db.fileDao().allFiles()
+    private val selection = MutableStateFlow(TimelineQuery())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val timelineFlow = selection.flatMapLatest { selected ->
+        ctx.db.messageDao().timelineFlow(selected.limit + 1, selected.filter.name, selected.query)
+            .map { selected to it }
+    }
+    val hasUploadFailures = ctx.db.jobDao().hasFailures()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    private val historyInitialized = ctx.db.metaDao().flagFlow(com.minidrop.app.sync.SyncCoordinator.K_INITIALIZED)
+
+    fun filterBy(filter: TimelineFilter, text: String): Boolean {
+        val current = selection.value
+        val query = text.trim()
+        if (current.filter == filter && current.query == query) return false
+        if (issue.value?.loadingOlder == true) dismissSyncIssue()
+        if (!busy.value && !sending.value) status.value = ""
+        selection.value = TimelineQuery(filter, query)
+        return true
+    }
+
+    fun toggleFavorite(row: TimelineRow) {
+        viewModelScope.launch {
+            if (row.favorite) ctx.db.messageDao().removeFavorite(row.id) else ctx.db.messageDao().addFavorite(row.id)
+            status.value = if (row.favorite) "已取消收藏" else "已收藏到本机，仍按 90 天保留"
+        }
+    }
+
+    suspend fun showContext(row: TimelineRow) {
+        val index = ctx.db.messageDao().timelinePosition(row.createdAt, row.id)
+        selection.value = TimelineQuery(limit = maxOf(PAGE_SIZE, index + 20))
+    }
 
     // 配置状态实时订阅：设置页保存后回到时间线立即生效
     private val configuredFlow = ctx.settings.settings.map { it.isConfigured }
 
     val uiState: StateFlow<TimelineUiState> = combine(
-        timelineFlow, filesFlow, combine(input, sending, attachments) { text, active, files -> Triple(text, active, files) },
+        timelineFlow, historyInitialized, combine(sending, attachments) { active, files -> active to files },
         busy, combine(status, configuredFlow, canLoadOlder) { s, c, l -> Triple(s, c, l) },
-    ) { timeline, files, (inputText, isSending, draftFiles), isBusy, (statusText, isConfigured, loadOlder) ->
+    ) { (selected, timeline), initialized, (isSending, draftFiles), isBusy, (statusText, isConfigured, loadOlder) ->
+        val more = timeline.size > selected.limit
         TimelineUiState(
-            timeline = timeline,
-            filesByMessage = files.groupBy { it.messageId },
-            input = inputText,
+            timeline = if (more) timeline.take(selected.limit) else timeline,
+            filter = selected.filter,
+            query = selected.query,
             busy = isBusy,
             sending = isSending,
             attachments = draftFiles,
             statusText = statusText,
             configured = isConfigured,
-            canLoadOlder = loadOlder,
+            moreLocal = more,
+            canLoadOlder = more || (isConfigured && loadOlder && selected.filter == TimelineFilter.ALL &&
+                selected.query.isEmpty() && (timeline.isNotEmpty() || initialized)),
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TimelineUiState())
 
 
-    fun onInputChange(value: String) {
-        input.value = value
+    fun attachText() {
+        if (sending.value) return
+        if (attachments.value.size >= Limits.MAX_FILES) {
+            status.value = "一次最多 ${Limits.MAX_FILES} 个附件，请先移除一个"
+            return
+        }
+        val text = input.text.toString()
+        if (!textTooLong(text)) return
+        sending.value = true
+        viewModelScope.launch {
+            try {
+                ctx.awaitReady()
+                withContext(NonCancellable) {
+                    when (val result = Staging.fromText(ctx, text, ctx.settingsSnapshot.maxFileBytes)) {
+                        is Staging.CopyResult.Failed -> status.value = result.text
+                        is Staging.CopyResult.TooLarge -> status.value = result.text
+                        is Staging.CopyResult.Ok -> {
+                            attachments.value = attachments.value + result.files
+                            if (input.text.contentEquals(text)) input.clearText()
+                            status.value = "文字已转为 TXT 附件，点击发送即可投递"
+                        }
+                    }
+                }
+            } finally {
+                sending.value = false
+                if (cleared) clearAttachments()
+            }
+        }
     }
 
     fun sendInput() {
         if (sending.value) return
-        val text = input.value
+        val text = input.text.toString()
         val submitted = attachments.value
         if (text.isBlank() && submitted.isEmpty()) return
         sending.value = true
@@ -88,9 +201,10 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
                         else ctx.send.enqueueFiles(submitted, text)
                     when (result) {
                         is com.minidrop.app.sync.SendResult.Ok -> {
-                            if (input.value == text) input.value = ""
+                            if (input.text.contentEquals(text)) input.clearText()
                             attachments.value = attachments.value - submitted.toSet()
-                            status.value = "已加入 MiniDrop"
+                            status.value = ctx.getString(if (ctx.settingsSnapshot.isConfigured) R.string.joined_minidrop
+                                else R.string.queued_offline)
                         }
                         is com.minidrop.app.sync.SendResult.Fail -> status.value = result.text
                     }
@@ -106,36 +220,62 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun refreshLatest() {
+        dismissSyncIssue()
+        status.value = "正在刷新…"
+        val outcome = ctx.sync.refresh()
+        canLoadOlder.value = true
+        issue.value = outcome.scanErrorCode?.let { SyncIssue(it, false) }
+        status.value = when {
+            outcome.failed > 0 -> "已获取 ${outcome.added} 条，${outcome.failed} 条暂时无法读取"
+            outcome.added > 0 -> "已刷新，新增 ${outcome.added} 条"
+            outcome.scanError -> ""
+            else -> ctx.getString(R.string.already_latest)
+        }
+    }
+
     fun refresh() {
         if (busy.value) return
         busy.value = true
         viewModelScope.launch {
-            status.value = "正在刷新…"
             try {
-                val outcome = ctx.sync.refresh()
-                status.value = when {
-                    outcome.scanError -> "刷新失败，请检查网络"
-                    outcome.failed > 0 -> "已获取 ${outcome.added} 条，${outcome.failed} 条暂时无法读取"
-                    outcome.added > 0 -> "已刷新，新增 ${outcome.added} 条"
-                    else -> "已是最新"
-                }
+                refreshLatest()
             } finally {
                 busy.value = false
             }
         }
     }
 
-    fun loadOlder() {
+    fun loadOlder() = loadOlderPage(null)
+
+    fun loadOlderPage(retryIds: Set<String>?) {
         if (busy.value) return
+        if (retryIds == null && uiState.value.moreLocal) {
+            selection.value = selection.value.copy(limit = selection.value.limit + PAGE_SIZE)
+            return
+        }
+        if (!uiState.value.canLoadOlder) return
         busy.value = true
         viewModelScope.launch {
-            status.value = "正在加载更早…"
+            dismissSyncIssue()
+            status.value = if (retryIds == null) "正在加载更早…" else "正在重试…"
             try {
-                val outcome = ctx.sync.loadOlder()
+                if (ctx.db.metaDao().get(com.minidrop.app.sync.SyncCoordinator.K_INITIALIZED) != "1") {
+                    refreshLatest()
+                    return@launch
+                }
+                val outcome = ctx.sync.loadOlder(retryIds)
+                if (selection.value.filter == TimelineFilter.ALL && selection.value.query.isEmpty() &&
+                    (outcome.scanError || outcome.failed > 0)) {
+                    issue.value = SyncIssue(outcome.scanErrorCode, true, outcome.retryIds.takeIf { it.isNotEmpty() })
+                }
+                canLoadOlder.value = !outcome.noMore || outcome.scanError || outcome.failed > 0
+                if (outcome.added > 0) selection.value = selection.value.copy(limit = selection.value.limit + outcome.added)
                 status.value = when {
-                    outcome.scanError -> "加载失败，请检查网络"
                     outcome.added > 0 -> "已加载 ${outcome.added} 条"
-                    outcome.noMore -> "没有更早记录"
+                    issue.value != null -> ""
+                    retryIds != null -> "没有可补充的记录"
+                    outcome.noMore -> ctx.getString(R.string.no_more_history)
                     else -> "已是本地最早"
                 }
             } finally {
@@ -144,26 +284,39 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun cancelPicking() { pickJob?.cancel() }
+
     /** Copy selected files into the composer; sending commits text and attachments together. */
     fun onFilesPicked(uris: List<android.net.Uri>) {
         if (uris.isEmpty() || sending.value) return
+        if (attachments.value.size + uris.size > Limits.MAX_FILES) {
+            status.value = "一次最多 ${Limits.MAX_FILES} 个附件，已保留原有选择"
+            return
+        }
         sending.value = true
         viewModelScope.launch {
-            status.value = "正在接收所选文件…"
+            pickJob = coroutineContext[Job]
+            copyProgress.value = "正在接收所选文件…"
             try {
-                val app = getApplication<MiniDropApp>()
-                app.awaitReady()
-                when (val result = com.minidrop.app.sync.Staging.copyAll(
-                    app, uris, app.settingsSnapshot.maxFileBytes,
-                ) { index, total -> status.value = "正在复制 ${index + 1}/$total…" }) {
-                    is com.minidrop.app.sync.Staging.CopyResult.TooLarge -> status.value = result.text
-                    is com.minidrop.app.sync.Staging.CopyResult.Failed -> status.value = result.text
-                    is com.minidrop.app.sync.Staging.CopyResult.Ok -> {
+                ctx.awaitReady()
+                when (val result = Staging.copyAll(
+                    ctx, uris, ctx.settingsSnapshot.maxFileBytes,
+                ) { index, total, percent ->
+                    copyProgress.value = "正在添加附件 ${index + 1}/$total" + (percent?.let { " · $it%" } ?: "…")
+                }) {
+                    is Staging.CopyResult.TooLarge -> status.value = result.text
+                    is Staging.CopyResult.Failed -> status.value = result.text
+                    is Staging.CopyResult.Ok -> {
                         attachments.value = attachments.value + result.files
-                        status.value = "已选择 ${attachments.value.size} 个附件，可补充文字后发送"
+                        status.value = ""
                     }
                 }
+            } catch (e: CancellationException) {
+                status.value = "已取消添加附件"
+                throw e
             } finally {
+                pickJob = null
+                copyProgress.value = null
                 sending.value = false
                 if (cleared) clearAttachments()
             }
@@ -176,7 +329,8 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
         Staging.cleanup(listOf(file))
     }
 
-    private fun clearAttachments() {
+    fun clearAttachments() {
+        if (sending.value) return
         Staging.cleanup(attachments.value)
         attachments.value = emptyList()
     }
@@ -196,88 +350,218 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun delete(messageId: String) {
+    fun delete(messageId: String, localOnly: Boolean) {
         viewModelScope.launch {
-            when (val result = ctx.delete.delete(messageId)) {
+            batchJobs.value[messageId]?.cancel()
+            ctx.db.fileDao().getByMessage(messageId).forEach { activeFileActions[it.fileId]?.cancel() }
+            when (val result = ctx.delete.delete(messageId, localOnly)) {
                 is com.minidrop.app.sync.DeleteService.Result.Ok -> status.value = "已删除"
                 is com.minidrop.app.sync.DeleteService.Result.Fail -> status.value = result.text
             }
         }
     }
 
-    fun downloadFile(fileId: String) = useFile(fileId, share = false)
+    fun shareText(text: String) {
+        val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+        try {
+            ctx.startActivity(Intent.createChooser(intent, "分享文字").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: android.content.ActivityNotFoundException) {
+            status.value = "没有可分享文字的应用"
+        }
+    }
 
-    fun openFile(fileId: String) = useFile(fileId, share = false)
+    private enum class FileAction { DOWNLOAD, OPEN, SHARE }
 
-    fun shareFile(fileId: String) = useFile(fileId, share = true)
+    fun downloadFile(fileId: String) { viewModelScope.launch { useFile(fileId, FileAction.DOWNLOAD) } }
+    fun openFile(fileId: String) { viewModelScope.launch { useFile(fileId, FileAction.OPEN) } }
+    fun shareFile(fileId: String) { viewModelScope.launch { useFile(fileId, FileAction.SHARE) } }
 
-    private val activeFileActions = mutableSetOf<String>()
-    private val preview = MutableStateFlow<ImagePreviewTarget?>(null)
-    val imagePreview: StateFlow<ImagePreviewTarget?> = preview
+    suspend fun prepareCopy(fileId: String): Intent? {
+        if (!useFile(fileId, FileAction.DOWNLOAD)) return null
+        val file = ctx.db.fileDao().getById(fileId) ?: return null
+        return Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(mimeFor(file.name, file.mime)).putExtra(Intent.EXTRA_TITLE, file.name)
+    }
+
+    fun saveCopy(fileId: String, target: Uri?) = viewModelScope.launch {
+        if (target == null) {
+            status.value = "已取消另存"
+            return@launch
+        }
+        status.value = "正在保存副本…"
+        try {
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val path = ctx.db.fileDao().getById(fileId)?.localPath() ?: throw java.io.FileNotFoundException()
+                require(target.toString() != path)
+                val resolver = ctx.contentResolver
+                val source = if (path.startsWith("content:")) resolver.openInputStream(Uri.parse(path)) else File(path).inputStream()
+                requireNotNull(source).use { input ->
+                    requireNotNull(resolver.openOutputStream(target)).use { output -> input.copyTo(output) }
+                }
+            }
+            status.value = "已保存副本"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            status.value = "保存失败，请检查文件和目标目录"
+        }
+    }
+
+    private val batchJobs = MutableStateFlow<Map<String, Job>>(emptyMap())
+    val batches: StateFlow<Map<String, Job>> get() = batchJobs
+
+    fun downloadAll(row: TimelineRow, share: Boolean = false) {
+        batchJobs.value[row.id]?.let { it.cancel(); return }
+        if ((!share && row.direction == "out") || row.files.size < 2) return
+        viewModelScope.launch {
+            if (issue.value?.fileError != null) dismissSyncIssue()
+            batchJobs.update { it + (row.id to coroutineContext[Job]!!) }
+            var ready = 0
+            val total = row.files.size
+            try {
+                row.files.sortedBy { it.idx }.forEachIndexed { index, file ->
+                    status.value = if (share) "正在准备分享 ${index + 1}/$total" else "正在下载附件 ${index + 1}/$total"
+                    if (useFile(file.fileId, FileAction.DOWNLOAD)) ready++
+                }
+                if (share && ready == total) {
+                    val files = ctx.db.fileDao().getByMessage(row.id)
+                    if (files.size == total) shareAttachments(files.sortedBy { it.idx })
+                } else status.value = if (ready == total) "$ready 个附件已在本机"
+                    else "已完成 $ready/$total 个附件，可重试未完成的下载"
+            } catch (e: CancellationException) {
+                status.value = "已取消批量下载，$ready 个附件可用"
+                throw e
+            } finally {
+                batchJobs.update { it - row.id }
+            }
+        }
+    }
+
+    private val activeFileActions = mutableMapOf<String, Job>()
+
+    fun cancelDownload(fileId: String) {
+        activeFileActions[fileId]?.cancel()
+        status.value = "下载已取消"
+    }
+
+    private val progress = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val downloads: StateFlow<Map<String, Int>> = progress
+    private val preview = MutableStateFlow<ImageGallery?>(null)
+    val imagePreview: StateFlow<ImageGallery?> = preview
     fun dismissImagePreview() { preview.value = null }
 
-    private fun useFile(fileId: String, share: Boolean) {
-        if (!activeFileActions.add(fileId)) return
-        viewModelScope.launch {
-            try {
-                ctx.download.ensureCacheConsistency(fileId)
-                val existing = ctx.db.fileDao().getById(fileId) ?: return@launch
-                if (!share && isPreviewImage(existing.name, existing.mime) && existing.sourcePath?.let { File(it).exists() } == true) {
-                    preview.value = ImagePreviewTarget(existing.sourcePath!!, existing.name)
-                    return@launch
-                }
-                if (existing.state != FileStates.CACHED) {
-                    when (val result = ctx.download.download(fileId)) {
-                        is com.minidrop.app.sync.DownloadService.Result.Ok -> {
-                            status.value = "下载完成"
-                            // The updated cache row refreshes the inline thumbnail. Opening needs a new tap.
-                            if (!share && isPreviewImage(existing.name, existing.mime)) return@launch
-                        }
-                        is com.minidrop.app.sync.DownloadService.Result.Fail -> {
-                            result.text?.let { status.value = it }
-                            return@launch
-                        }
-                    }
-                }
-                val file = ctx.db.fileDao().getById(fileId) ?: return@launch
-                val path = file.cachePath ?: return@launch
-                if (!share && isPreviewImage(file.name, file.mime)) {
-                    preview.value = ImagePreviewTarget(path, file.name)
-                    return@launch
-                }
-                // 旧消息可能没有 mime：优先扩展名推断，避免用 octet-stream 打不开
-                val mime = file.mime?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
-                    ?: com.minidrop.app.core.MimeTypes.fromName(file.name)
-                    ?: "application/octet-stream"
-                try {
-                    // SAF 目录下载的文件直接用 content uri；私有目录走 FileProvider
-                    val uri = if (path.startsWith("content:")) {
-                        android.net.Uri.parse(path)
-                    } else {
-                        androidx.core.content.FileProvider.getUriForFile(
-                            getApplication<MiniDropApp>(), "com.minidrop.app.fileprovider", File(path),
-                        )
-                    }
-                    val intent = if (share) {
-                        val send = android.content.Intent(android.content.Intent.ACTION_SEND)
-                            .setType(mime)
-                            .putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                            .apply { clipData = android.content.ClipData.newRawUri(file.name, uri) }
-                            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        android.content.Intent.createChooser(send, "分享文件")
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    } else {
-                        android.content.Intent(android.content.Intent.ACTION_VIEW)
-                            .setDataAndType(uri, mime)
-                            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    getApplication<MiniDropApp>().startActivity(intent)
-                } catch (_: Exception) {
-                    status.value = if (share) "无法分享该文件" else "没有关联应用可以打开该文件"
-                }
-            } finally {
-                activeFileActions.remove(fileId)
+    fun previewAttachment(item: StagedFile) {
+        if (!item.file.isFile) {
+            status.value = "找不到附件，请重新添加"
+            return
+        }
+        if (isPreviewImage(item.displayName, null)) {
+            val images = attachments.value.filter { isPreviewImage(it.displayName, null) && it.file.isFile }
+                .map { ImagePreviewTarget(it.file.absolutePath, it.displayName) }
+            preview.value = ImageGallery(ImagePreviewTarget(item.file.absolutePath, item.displayName), images)
+        } else openLocalFile(item.file.absolutePath, item.displayName, null, false)
+    }
+
+    fun usePreview(image: ImagePreviewTarget, share: Boolean) {
+        openLocalFile(image.path, image.name, image.mime, share)
+    }
+
+    private fun mimeFor(name: String, contentType: String?) =
+        contentType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: com.minidrop.app.core.MimeTypes.fromName(name) ?: "application/octet-stream"
+
+    private fun fileUri(path: String, name: String): Uri = if (path.startsWith("content:")) Uri.parse(path)
+        else androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", File(path), name)
+
+    private fun shareAttachments(files: List<FileEntity>) {
+        try {
+            val uris = files.mapTo(ArrayList()) { file ->
+                fileUri(requireNotNull(file.localPath()), file.name)
             }
+            val types = files.map { mimeFor(it.name, it.mime) }.distinct()
+            val common = types.singleOrNull() ?: if (types.all { it.startsWith("image/") }) "image/*" else "*/*"
+            val clip = ClipData("MiniDrop", types.toTypedArray(), ClipData.Item(uris.first()))
+            for (uri in uris.drop(1)) clip.addItem(ClipData.Item(uri))
+            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).setType(common)
+                .putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                .apply { clipData = clip }
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            ctx.startActivity(Intent.createChooser(intent, "分享全部附件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            status.value = "${uris.size} 个附件已就绪"
+        } catch (_: Exception) {
+            status.value = "无法分享附件，请重试"
+        }
+    }
+
+    private fun openLocalFile(path: String, name: String, contentType: String?, share: Boolean) {
+        val mime = mimeFor(name, contentType)
+        try {
+            val uri = fileUri(path, name)
+            val intent = if (share) {
+                val send = Intent(Intent.ACTION_SEND)
+                    .setType(mime)
+                    .putExtra(Intent.EXTRA_STREAM, uri)
+                    .apply { clipData = android.content.ClipData.newRawUri(name, uri) }
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                Intent.createChooser(send, "分享文件")
+            } else Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+            ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (_: Exception) {
+            status.value = if (share) "无法分享该文件" else "没有关联应用可以打开该文件"
+            preview.value = null
+        }
+    }
+
+    private suspend fun useFile(fileId: String, action: FileAction): Boolean {
+        if (fileId in activeFileActions) return false
+        val share = action == FileAction.SHARE
+        activeFileActions[fileId] = coroutineContext[Job]!!
+        try {
+            withContext(kotlinx.coroutines.Dispatchers.IO) { ctx.download.ensureCacheConsistency(fileId) }
+            val existing = ctx.db.fileDao().getById(fileId) ?: return false
+            val source = existing.usableSource()
+            if (source == null && existing.state != FileStates.CACHED) {
+                if (existing.state == FileStates.PENDING || existing.state == FileStates.UPLOADING ||
+                    existing.state == FileStates.UPLOADED && ctx.db.jobDao().getById(existing.messageId) != null) {
+                    status.value = "「${existing.name}」的本机副本不可用，请重新添加"
+                    return false
+                }
+                if (issue.value?.fileError != null && existing.messageId !in batchJobs.value) dismissSyncIssue()
+                progress.update { it + (fileId to 0) }
+                val result = ctx.download.download(fileId) { percent ->
+                    progress.update { it + (fileId to percent) }
+                }
+                when (result) {
+                    is com.minidrop.app.sync.DownloadService.Result.Ok -> {
+                        status.value = "下载完成"
+                        // The updated cache row refreshes the inline thumbnail. Opening needs a new tap.
+                        if (!share && isPreviewImage(existing.name, existing.mime)) return true
+                    }
+                    is com.minidrop.app.sync.DownloadService.Result.Fail -> {
+                        if ((result.remoteStatus == DavStatus.AUTH_ERROR || result.remoteStatus == DavStatus.NOT_FOUND) &&
+                            issue.value?.retryIds == null) {
+                            val code = if (result.remoteStatus == DavStatus.AUTH_ERROR) ErrorCodes.AUTH else null
+                            issue.value = SyncIssue(code, false, fileError = result.text)
+                            status.value = ""
+                        } else result.text?.let { status.value = it }
+                        return false
+                    }
+                }
+            } else if (action == FileAction.DOWNLOAD) status.value = "文件已在本机"
+            if (action == FileAction.DOWNLOAD) return true
+            val file = ctx.db.fileDao().getById(fileId) ?: return false
+            val path = source ?: file.cachePath ?: return false
+            if (!share && isPreviewImage(file.name, file.mime)) {
+                val images = ctx.db.fileDao().getByMessage(file.messageId).sortedBy { it.idx }
+                    .filter { isPreviewImage(it.name, it.mime) }.mapNotNull { it.localImage() }
+                preview.value = ImageGallery(ImagePreviewTarget(path, file.name, file.mime), images)
+                return true
+            }
+            openLocalFile(path, file.name, file.mime, share)
+            return true
+        } finally {
+            activeFileActions.remove(fileId)
+            progress.update { it - fileId }
         }
     }
 
@@ -285,3 +569,11 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
         status.value = "已复制"
     }
 }
+
+internal fun FileEntity.usableSource(): String? = sourcePath?.takeIf { sourceIssue() == null }
+
+internal fun FileEntity.localPath(): String? = usableSource()
+    ?: cachePath?.takeIf { it.startsWith("content:") || File(it).isFile }
+
+internal fun textTooLong(value: String) = value.length > Limits.MAX_TEXT_BYTES / 3 &&
+    value.toByteArray(Charsets.UTF_8).size > Limits.MAX_TEXT_BYTES

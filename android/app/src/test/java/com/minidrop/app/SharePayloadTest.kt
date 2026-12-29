@@ -53,4 +53,28 @@ class SharePayloadTest {
         assertEquals("文字", SharePayload.from(intent).text)
         assertEquals(SharePayload(null, emptyList()), SharePayload.from(Intent(Intent.ACTION_VIEW).setData(first)))
     }
+
+    @Test fun browserLinksAreSharedAsTextWithoutReadingThemAsFiles() {
+        val url = Uri.parse("https://example.org/notes?q=50%25&lang=zh")
+        val payload = SharePayload.from(Intent(Intent.ACTION_SEND).setData(url))
+        assertEquals(url.toString(), payload.text)
+        assertTrue(payload.uris.isEmpty())
+        val duplicate = Intent(Intent.ACTION_SEND).apply {
+            putExtra(Intent.EXTRA_TEXT, "资料\n$url")
+            clipData = ClipData.newRawUri("link", url)
+        }
+        assertEquals("资料\n$url", SharePayload.from(duplicate).text)
+    }
+
+    @Test fun mixedClipsPreserveCaptionFileAndLinkTogether() {
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            clipData = ClipData.newPlainText("text", "参考说明").apply {
+                addItem(ClipData.Item(first))
+                addItem(ClipData.Item(Uri.parse("https://example.org/design")))
+            }
+        }
+        val payload = SharePayload.from(intent)
+        assertEquals("参考说明\nhttps://example.org/design", payload.text)
+        assertEquals(listOf(first), payload.uris)
+    }
 }

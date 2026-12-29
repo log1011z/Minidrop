@@ -78,6 +78,19 @@ class UlidTest {
     }
 
     @Test
+    fun sharedMonthIgnoresDeviceLanguageAndCalendar() {
+        val original = java.util.Locale.getDefault()
+        try {
+            val ms = java.time.Instant.parse("2025-12-31T23:00:00Z").toEpochMilli()
+            for (language in listOf("ar-EG", "th-TH")) {
+                java.util.Locale.setDefault(java.util.Locale.forLanguageTag(language))
+                assertEquals("2025-12", com.minidrop.app.core.UlidClock.monthFromMs(ms))
+                assertEquals("2025-12", com.minidrop.app.core.UlidClock.previousMonth("2026-01"))
+            }
+        } finally { java.util.Locale.setDefault(original) }
+    }
+
+    @Test
     fun `previous month wraps year`() {
         assertEquals("2026-08", com.minidrop.app.core.UlidClock.previousMonth("2026-09"))
         assertEquals("2025-12", com.minidrop.app.core.UlidClock.previousMonth("2026-01"))

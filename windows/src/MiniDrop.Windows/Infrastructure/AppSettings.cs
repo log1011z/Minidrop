@@ -12,6 +12,8 @@ public sealed class AppSettings
     public string DeviceName { get; set; } = Environment.MachineName is { Length: > 0 } m && m.Length <= 32 ? m : "Windows";
     public string DownloadDir { get; set; } = DefaultDownloadDir();
     public long MaxFileBytes { get; set; } = MiniDrop.Domain.Limits.DefaultMaxFileBytes;
+    public string Theme { get; set; } = "System";
+    public bool SendWithCtrlEnter { get; set; }
     public bool NotifyOnSendSuccess { get; set; } = true;
     public bool NotifyOnSendFailure { get; set; } = true;
 
@@ -21,7 +23,8 @@ public sealed class AppSettings
     public static string FilePath() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MiniDrop", "settings.json");
 
-    public bool IsConfigured => Account.Length > 0;
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(Account);
+    public AppSettings Copy() => (AppSettings)MemberwiseClone();
 
     public static AppSettings Load()
     {

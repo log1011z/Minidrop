@@ -147,9 +147,10 @@ public static class UlidClock
     }
 
     public static string MonthFromMs(long ms) =>
-        DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime.ToString("yyyy-MM");
+        CurrentUtcMonth(DateTimeOffset.FromUnixTimeMilliseconds(ms));
 
-    public static string CurrentUtcMonth(DateTimeOffset now) => now.UtcDateTime.ToString("yyyy-MM");
+    public static string CurrentUtcMonth(DateTimeOffset now) =>
+        now.UtcDateTime.ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture);
 
     public static string PreviousMonth(string month)
     {
@@ -171,7 +172,7 @@ public static class UlidClock
         return now.ToUnixTimeMilliseconds() - ms >= RetentionDays * 24L * 3600 * 1000;
     }
 
-    /// <summary>90 天边界所在的月份（该月及更早的 ULID 已到期）。</summary>
+    /// <summary>90 天边界所在月份，月内记录需逐条判断到期时间。</summary>
     public static string ExpiryMonth(DateTimeOffset now)
         => MonthFromMs(now.ToUnixTimeMilliseconds() - RetentionDays * 24L * 3600 * 1000);
 }

@@ -7,6 +7,7 @@ object MimeTypes {
     fun fromName(name: String): String? {
         val ext = name.substringAfterLast('.', "").lowercase()
         if (ext.isEmpty()) return null
+        if (ext == "txt") return "text/plain"
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
     }
 }

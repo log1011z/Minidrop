@@ -9,7 +9,9 @@ public static class ClipboardImageStore
     public static string Save(BitmapSource image, string directory)
     {
         Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, $"截图-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.png");
+        var name = $"截图-{DateTime.Now:yyyyMMdd-HHmmss}";
+        var path = Path.Combine(directory, name + ".png");
+        for (var i = 2; File.Exists(path); i++) path = Path.Combine(directory, $"{name}-{i}.png");
         try
         {
             var encoder = new PngBitmapEncoder();

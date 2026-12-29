@@ -13,7 +13,12 @@ import com.minidrop.app.sync.SyncCoordinator
 import com.minidrop.app.sync.UploadPump
 import com.minidrop.app.sync.UploadPumpWorker
 import com.minidrop.app.webdav.WebDavClient
+import com.minidrop.app.webdav.RequestGate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CompletableDeferred
 
 /** 组合根：全局唯一数据库 / WebDAV 工厂 / 各服务。 */
@@ -110,13 +115,35 @@ class MiniDropApp : Application() {
         }
     }
 
+    private val requestGate = RequestGate()
+
     private fun davFactory(): WebDavClient {
         val snapshot = settingsSnapshot
+        val password = passwordSnapshot
         return WebDavClient(
             rootUrl = snapshot.rootUrl,
             account = snapshot.account,
-            passwordProvider = { passwordSnapshot },
+            passwordProvider = { password },
+            gate = requestGate,
         )
+    }
+
+    /** 切换账号时阻止上传领取旧任务，保存新配置失败则保留原有队列。 */
+    internal suspend fun switchDataset(save: suspend () -> Unit): Boolean {
+        if (sync.mutex.isLocked || !pump.mutex.tryLock()) return false
+        try {
+            return sync.mutex.withLock {
+                if (db.fileDao().hasActiveDownloads()) return@withLock false
+                withContext(Dispatchers.IO + NonCancellable) {
+                    save()
+                    db.clearAllTables()
+                    refreshCredentials()
+                }
+                true
+            }
+        } finally {
+            pump.mutex.unlock()
+        }
     }
 
     /** 设置保存后调用：刷新密码快照，仅重排 AUTH failed job。 */

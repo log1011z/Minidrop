@@ -1,6 +1,5 @@
 using System.IO;
 using System.Windows;
-using System.Windows.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using MiniDrop.Application;
 using MiniDrop.Domain;
@@ -15,23 +14,45 @@ public partial class SettingsWindow : Window
 {
     private readonly SettingsViewModel _vm;
 
-    public SettingsWindow()
+    public SettingsWindow(SettingsViewModel? settings = null)
     {
         InitializeComponent();
-        _vm = new SettingsViewModel();
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        _vm = settings ?? new SettingsViewModel();
         DataContext = _vm;
-        Loaded += (_, _) => PasswordBox.Password = _vm.LoadedPassword ?? "";
-        RootBorder.SizeChanged += (_, _) => UpdateRootClip();
+        var originalTheme = _vm.Theme;
+        if (System.Windows.Application.Current is App app)
+        {
+            _vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(_vm.Theme)) app.ApplyTheme(_vm.Theme);
+            };
+            Closed += (_, _) =>
+            {
+                if (DialogResult != true && _vm.Theme != originalTheme) app.ApplyTheme(originalTheme);
+            };
+        }
+        PasswordBox.PasswordChanged += (_, _) =>
+        {
+            _vm.ClearResult();
+            PasswordHint.Visibility = PasswordBox.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        };
+        Navigation.SelectionChanged += (_, _) => ContentScroll.ScrollToTop();
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != System.Windows.Input.Key.F1) return;
+            ShowShortcuts();
+            e.Handled = true;
+        };
+        Closing += (_, e) => e.Cancel = !IsEnabled;
     }
 
-    /// <summary>Clip child backgrounds to the same radius drawn by RootBorder.</summary>
-    private void UpdateRootClip()
+    public void ShowShortcuts()
     {
-        if (RootBorder.ActualWidth <= 0 || RootBorder.ActualHeight <= 0)
-            return;
-
-        RootBorder.Clip = new RectangleGeometry(
-            new Rect(0, 0, RootBorder.ActualWidth, RootBorder.ActualHeight), 8, 8);
+        Navigation.SelectedIndex = 3;
+        ContentScroll.ScrollToTop();
+        ContentScroll.Focus();
     }
 
     private void BrowseDownloadDir_Click(object sender, RoutedEventArgs e)
@@ -46,70 +67,68 @@ public partial class SettingsWindow : Window
 
     private async void TestConnection_Click(object sender, RoutedEventArgs e)
     {
-        await _vm.TestConnectionAsync(PasswordBox.Password);
+        IsEnabled = false;
+        try
+        {
+            var result = await _vm.TestConnectionAsync(PasswordBox.Password);
+            _vm.HasError = !result.Ok;
+        }
+        finally { IsEnabled = true; }
     }
 
     private async void Save_Click(object sender, RoutedEventArgs e)
     {
-        DisableButtons();
+        _vm.ClearResult();
+        IsEnabled = false;
+        bool saved = false;
         try
         {
-            var (ok, error) = await _vm.SaveAsync(PasswordBox.Password, this);
-            if (ok)
+            var result = await _vm.SaveAsync(PasswordBox.Password, this);
+            saved = result.Ok;
+            if (!saved)
             {
-                MessageBox.Show(this, "设置已保存", "MiniDrop", MessageBoxButton.OK, MessageBoxImage.Information);
-                DialogResult = true;
-            }
-            else
-            {
-                MessageBox.Show(this, error ?? "保存失败", "MiniDrop", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Navigation.SelectedIndex = _vm.ErrorPage;
+                _vm.HasError = true;
+                _vm.TestResult = result.Error ?? "保存失败";
             }
         }
-        finally
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
-            EnableButtons();
+            _vm.HasError = true;
+            _vm.TestResult = "无法保存设置，请检查目录和凭据";
         }
+        finally { IsEnabled = true; }
+        if (saved) DialogResult = true;
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e) => DialogResult = false;
 
-    private void CloseTitleButton_Click(object sender, RoutedEventArgs e) => DialogResult = false;
-
-    private void TitleBar_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
-    {
-        if (e.ClickCount == 2) { Close(); return; }
-        try { DragMove(); } catch (InvalidOperationException) { }
-    }
-
     private async void MaintainRemote_Click(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, "扫描 90 天前月份并清理远端记录？", "MiniDrop",
-                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+        if (!new ConfirmationWindow("清理过期投递？", _vm.Account, _vm.RootUrl,
+                "清理此账号中已满 90 天的远端投递和附件，包括收藏。此操作无法撤销。", "清理").Ask(this))
             return;
-        DisableButtons();
+        _vm.ClearResult();
+        _vm.TestResult = "正在清理…";
+        IsEnabled = false;
         try
         {
             var outcome = await Services.Maintenance.MaintainAsync(CancellationToken.None);
             _vm.RefreshMaintenanceInfo();
-            MessageBox.Show(this,
-                outcome.ScanError ? "维护失败，请检查网络" : $"已清理 {outcome.Processed} 条远端记录",
-                "MiniDrop", MessageBoxButton.OK, MessageBoxImage.Information);
+            _vm.HasError = outcome.ScanError || outcome.Failed > 0;
+            _vm.TestResult = outcome.ScanError ? $"已清理 {outcome.Processed} 条，扫描中断，请重试"
+                : outcome.Failed > 0 ? $"已清理 {outcome.Processed} 条，{outcome.Failed} 条失败，请重试"
+                : $"已清理 {outcome.Processed} 条远端记录";
         }
-        finally
-        {
-            EnableButtons();
-        }
+        finally { IsEnabled = true; }
     }
 
     private void RetryRejected_Click(object sender, RoutedEventArgs e)
     {
         new RejectedDao(Services.Db).ClearQuarantine();
-        _vm.RefreshMaintenanceInfo();
-        MessageBox.Show(this, "已清除拒绝标记，下次刷新将重新尝试", "MiniDrop", MessageBoxButton.OK, MessageBoxImage.Information);
+        _vm.ClearResult();
+        _vm.TestResult = "已清除标记，下次刷新时将重新尝试";
     }
-
-    private void DisableButtons() => IsEnabled = false;
-    private void EnableButtons() => IsEnabled = true;
 }
 
 public partial class SettingsViewModel : ObservableObject
@@ -120,13 +139,52 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private string _downloadDir = "";
     [ObservableProperty] private string _maxFileMb = "500";
     [ObservableProperty] private bool _notifyOnSendSuccess = true;
+    [ObservableProperty] private bool _notifyOnSendFailure = true;
+    [ObservableProperty] private string _theme = "System";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SendKey))]
+    private bool _sendWithCtrlEnter;
+    public string SendKey => SendWithCtrlEnter ? "Ctrl+Enter" : "Enter";
+    [ObservableProperty] private bool _hasError;
     [ObservableProperty] private string _testResult = "";
     [ObservableProperty] private string _maintenanceInfo = "";
 
-    public string? LoadedPassword { get; private set; }
+    public int ErrorPage { get; private set; }
+    private static Uri? DirectoryUri(string url)
+    {
+        if (!Uri.TryCreate(url.Trim().TrimEnd('/') + "/", UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || uri.Host.Length == 0 || uri.Query.Length > 0 ||
+            uri.Fragment.Length > 0 || uri.UserInfo.Length > 0) return null;
+        return uri;
+    }
+
+    private bool SameAccount => Account.Trim() == _originalAccount;
+    private bool SameDirectory => _originalRoot is not null && _originalRoot.Equals(DirectoryUri(RootUrl));
+    private bool CanReusePassword => SameAccount && _originalPassword.Length > 0 && _originalRoot is not null &&
+        DirectoryUri(RootUrl)?.Authority == _originalRoot.Authority;
+    public string PasswordPlaceholder => CanReusePassword ? "已保存，留空保持不变" : "请输入应用密码";
+    public bool CanMaintain => !string.IsNullOrEmpty(_originalAccount) && SameAccount && SameDirectory;
+
+    private string ResolvePassword(string password) =>
+        password.Length == 0 && CanReusePassword ? _originalPassword : password;
+
+    public void ClearResult()
+    {
+        TestResult = "";
+        HasError = false;
+    }
+
+    partial void OnAccountChanged(string value) => ConnectionEdited();
+    partial void OnRootUrlChanged(string value) => ConnectionEdited();
+    private void ConnectionEdited()
+    {
+        ClearResult();
+        OnPropertyChanged(nameof(CanMaintain));
+        OnPropertyChanged(nameof(PasswordPlaceholder));
+    }
 
     private readonly string _originalAccount;
-    private readonly string _originalRootUrl;
+    private readonly Uri? _originalRoot;
     private readonly string _originalPassword;
     private readonly Func<AppSettings> _loadSettings;
     private readonly Action<AppSettings> _saveSettings;
@@ -143,10 +201,12 @@ public partial class SettingsViewModel : ObservableObject
         DownloadDir = s.DownloadDir;
         MaxFileMb = (s.MaxFileBytes / (1024 * 1024)).ToString();
         NotifyOnSendSuccess = s.NotifyOnSendSuccess;
-        LoadedPassword = (loadPassword ?? CredentialManager.Load)();
+        NotifyOnSendFailure = s.NotifyOnSendFailure;
+        Theme = s.Theme;
+        SendWithCtrlEnter = s.SendWithCtrlEnter;
         _originalAccount = s.Account;
-        _originalRootUrl = s.RootUrl;
-        _originalPassword = LoadedPassword ?? "";
+        _originalRoot = DirectoryUri(s.RootUrl);
+        _originalPassword = (loadPassword ?? CredentialManager.Load)() ?? "";
         RefreshMaintenanceInfo();
     }
 
@@ -154,21 +214,26 @@ public partial class SettingsViewModel : ObservableObject
     {
         var meta = new MetaDao(Services.Db);
         var last = meta.Get(MetaDao.LastRemoteMaintenanceAt);
-        MaintenanceInfo = last is null
-            ? "尚未执行过远端维护；手动刷新后超过 7 天会自动执行一次受限维护"
-            : $"最近一次远端维护：{last}（UTC）";
+        MaintenanceInfo = DateTimeOffset.TryParse(last, System.Globalization.CultureInfo.InvariantCulture, out var at)
+            ? $"上次清理 {at.LocalDateTime:yyyy-MM-dd HH:mm}" : "尚未清理。手动刷新时，每隔 7 天会自动清理一次。";
     }
 
     /// <summary>测试连接（§11.2）：PROPFIND 根 → 确保三个一级目录；不扫描消息。</summary>
     public async Task<(bool Ok, string? Error)> TestConnectionAsync(string password)
     {
+        ClearResult();
+        var root = DirectoryUri(RootUrl);
+        if (root is null) return (false, TestResult = "请填写有效的 HTTPS 目录地址");
+        password = ResolvePassword(password);
+        if (string.IsNullOrWhiteSpace(Account) || string.IsNullOrWhiteSpace(password))
+            return (false, TestResult = "请填写账号和应用密码");
         TestResult = "正在测试连接…";
         try
         {
             using var dav = new WebDavClient(new WebDavOptions
             {
-                RootUrl = WebDavClient.NormalizeRootUrl(RootUrl),
-                Account = Account,
+                RootUrl = root.AbsoluteUri,
+                Account = Account.Trim(),
                 PasswordProvider = () => password,
                 Timeout = TimeSpan.FromSeconds(15),
             }, App.Gate);
@@ -183,6 +248,8 @@ public partial class SettingsViewModel : ObservableObject
                 TestResult = $"测试失败：服务不可达（{propfind.Result.Status}）";
                 return (false, "服务不可达");
             }
+            if (propfind.Result.Status == DavStatus.NotFound && !(await dav.MkColAsync("")).Ok)
+                return (false, TestResult = "无法创建根目录，请检查地址和写入权限");
             foreach (var dir in new[] { RemotePaths.ItemsRoot, RemotePaths.TombstonesRoot, RemotePaths.FilesRoot })
             {
                 var mk = await dav.MkColAsync(dir);
@@ -192,7 +259,7 @@ public partial class SettingsViewModel : ObservableObject
                     return (false, TestResult);
                 }
             }
-            TestResult = "测试成功 ✓";
+            TestResult = "连接成功";
             return (true, null);
         }
         catch (ArgumentException)
@@ -209,8 +276,22 @@ public partial class SettingsViewModel : ObservableObject
 
     public async Task<(bool Ok, string? Error)> SaveAsync(string password, Window owner)
     {
-        var connectionChanged = Account.Trim() != _originalAccount
-            || RootUrl.Trim() != _originalRootUrl || password != _originalPassword;
+        ErrorPage = 1;
+        if (DeviceName.Trim().Length is 0 or > 32) return (false, "设备名称需为 1 到 32 个字符");
+        if (!long.TryParse(MaxFileMb, out var mb) || mb <= 0 || mb > long.MaxValue / (1024 * 1024))
+            return (false, "单文件上限需为有效的正整数");
+        if (!Path.IsPathFullyQualified(DownloadDir.Trim()))
+            return (false, "请选择完整的下载目录");
+        try { Directory.CreateDirectory(DownloadDir.Trim()); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return (false, "下载目录不可用，请重新选择");
+        }
+
+        ErrorPage = 0;
+        password = ResolvePassword(password);
+        var datasetChanged = !SameAccount || !SameDirectory;
+        var connectionChanged = datasetChanged || password != _originalPassword;
         if (connectionChanged)
         {
             var (ok, error) = await TestConnectionAsync(password);
@@ -220,39 +301,44 @@ public partial class SettingsViewModel : ObservableObject
         var s = _loadSettings();
 
         // 账号或根 URL 变更 = 切换数据集（§11.3）
-        var accountChanged = !string.Equals(Account.Trim(), _originalAccount, StringComparison.Ordinal);
-        var urlChanged = !string.Equals(WebDavClient.NormalizeRootUrl(RootUrl), _originalRootUrl, StringComparison.Ordinal);
-        if ((accountChanged || urlChanged) && (_originalAccount.Length > 0))
+        var switching = datasetChanged && _originalAccount.Length > 0;
+        if (switching)
         {
-            if (new JobDao(Services.Db).Count(JobState.Uploading) > 0)
-                return (false, "有正在上传的任务，请等待完成后再切换账号");
-            var confirm = MessageBox.Show(owner,
-                "账号或根 URL 变更将切换到新的数据集：\n将清空本地消息索引、下载缓存、拒绝记录和历史游标（不会删除你的原始文件）。\n\n继续？",
-                "MiniDrop", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (confirm != MessageBoxResult.Yes)
+            if (!new ConfirmationWindow("切换到新的投递箱？", Account.Trim(), RootUrl.Trim(),
+                    "将清空本机投递记录、待发送队列、收藏和同步进度。原始文件和原账号的远端记录会保留。", "切换并保存").Ask(owner))
                 return (false, "已取消");
-
-            Services.Db.Write(tx =>
-            {
-                using var cmd = tx.Connection!.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = "DELETE FROM messages; DELETE FROM rejected_items; DELETE FROM sync_months; DELETE FROM meta;";
-                cmd.ExecuteNonQuery();
-            });
         }
 
-        s.RootUrl = WebDavClient.NormalizeRootUrl(RootUrl);
+        s.RootUrl = DirectoryUri(RootUrl)!.AbsoluteUri;
         s.Account = Account.Trim();
         s.DeviceName = DeviceName.Trim();
-        s.DownloadDir = DownloadDir;
-        s.MaxFileBytes = Math.Max(1, long.TryParse(MaxFileMb, out var mb) ? mb : 500) * 1024 * 1024;
+        s.DownloadDir = DownloadDir.Trim();
+        s.MaxFileBytes = mb * 1024 * 1024;
+        s.Theme = Theme;
+        s.SendWithCtrlEnter = SendWithCtrlEnter;
+        s.NotifyOnSendFailure = NotifyOnSendFailure;
         s.NotifyOnSendSuccess = NotifyOnSendSuccess;
-        Directory.CreateDirectory(s.DownloadDir);
-        _saveSettings(s);
+        void Save()
+        {
+            if (password != _originalPassword) CredentialManager.Save(password);
+            _saveSettings(s);
+        }
+        void SwitchDataset() => Services.Db.Write(tx =>
+        {
+            using var cmd = tx.Connection!.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM messages; DELETE FROM rejected_items; DELETE FROM sync_months; DELETE FROM meta;";
+            cmd.ExecuteNonQuery();
+            Save();
+        });
+
+        if (!switching) Save();
+        else if (Services.Sync.Mutex.IsBusy || Services.Transfers.HasActiveTransfers ||
+                 !Services.Pump.TrySwitchDataset(SwitchDataset))
+            return (false, "请等待同步和传输完成后再切换账号");
 
         if (connectionChanged)
         {
-            CredentialManager.Save(password);
             new JobDao(Services.Db).RequeueAuthFailed();
             Services.Pump.Wake();
         }

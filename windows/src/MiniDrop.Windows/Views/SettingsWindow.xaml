@@ -1,107 +1,260 @@
 <Window x:Class="MiniDrop.Windows.Views.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
-        Title="MiniDrop 设置" Width="540" SizeToContent="Height"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        FontFamily="{StaticResource AppFont}" FontSize="13"
-        WindowStyle="None" AllowsTransparency="True" Background="Transparent">
+        Title="MiniDrop 设置" Width="608" Height="526" MinWidth="500" MinHeight="360"
+        WindowStartupLocation="CenterOwner" WindowStyle="None" ResizeMode="CanResize"
+        UseLayoutRounding="True" FontFamily="{StaticResource AppFont}" FontSize="14"
+        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+        Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="36" ResizeBorderThickness="5" GlassFrameThickness="0" UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+    <Window.Resources>
+        <Style x:Key="Section" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="22" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,0,0,14" />
+        </Style>
+        <Style x:Key="Field" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Margin" Value="0,0,0,5" />
+        </Style>
+        <Style x:Key="Hint" TargetType="TextBlock" BasedOn="{StaticResource Secondary}">
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="0,6,0,0" />
+        </Style>
+        <Style x:Key="ShortcutGroup" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,15,0,5" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+        </Style>
+        <Style x:Key="Shortcut" TargetType="ContentControl">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContentControl">
+                        <DockPanel Margin="0,3,0,3">
+                            <Border DockPanel.Dock="Right" CornerRadius="4" Padding="8,3" Margin="8,0,0,0"
+                                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1"
+                                    Background="{DynamicResource SubtleFillColorSecondaryBrush}">
+                                <TextBlock Text="{TemplateBinding Tag}" FontSize="12" />
+                            </Border>
+                            <TextBlock Text="{TemplateBinding Content}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                        </DockPanel>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="SettingsItem" TargetType="ListBoxItem">
+            <Setter Property="Margin" Value="0,2" />
+            <Setter Property="Height" Value="40" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="Item" Background="Transparent" CornerRadius="5">
+                            <DockPanel>
+                                <Border x:Name="Marker" Width="3" Height="18" CornerRadius="2" />
+                                <TextBlock Style="{StaticResource Glyph}" Margin="12,0,10,0" Text="{TemplateBinding Tag}" />
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Item" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Item" Property="Background" Value="{DynamicResource ControlAltFillColorQuarternaryBrush}" />
+                                <Setter TargetName="Marker" Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
 
-    <shell:WindowChrome.WindowChrome>
-        <!-- CaptionHeight=0：拖拽用 DragMove 自行处理，按钮点击不经过 chrome 命中测试 -->
-        <shell:WindowChrome CaptionHeight="0"
-                            GlassFrameThickness="0"
-                            UseAeroCaptionButtons="False" />
-    </shell:WindowChrome.WindowChrome>
-
-    <Border x:Name="RootBorder" Background="{StaticResource WindowBackground}" CornerRadius="8"
-            BorderBrush="#D9D9D9" BorderThickness="1">
-        <Grid>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
-
-            <!-- 标题栏：独立于内容边距，X 按钮不与圆角/负边距重叠 -->
-            <DockPanel Grid.Row="0" Height="36" LastChildFill="True" Margin="10,3,2,0"
-                       MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
-                <TextBlock Text="设置" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="#1B1B1B" />
-                <Button DockPanel.Dock="Right"
-                        Style="{StaticResource CloseCaptionButton}" Content="&#xE8BB;"
-                        Click="CloseTitleButton_Click"
-                        Width="40" Height="30" />
-                <Border Background="Transparent" />
-            </DockPanel>
-
-            <StackPanel Grid.Row="1" Margin="18,0,18,16">
-                <TextBlock Text="WebDAV 连接" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,6" />
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="110" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-
-                <TextBlock Text="根 URL" Grid.Row="0" Foreground="{StaticResource MutedBrush}" />
-                <TextBox Text="{Binding RootUrl}" Grid.Row="0" Grid.Column="1" />
-
-                <TextBlock Text="账号" Grid.Row="1" Margin="0,8,8,0" Foreground="{StaticResource MutedBrush}" />
-                <TextBox Text="{Binding Account}" Grid.Row="1" Grid.Column="1" Margin="0,8,0,3" />
-
-                <TextBlock Text="应用密码" Grid.Row="2" Foreground="{StaticResource MutedBrush}" />
-                <PasswordBox x:Name="PasswordBox" Grid.Row="2" Grid.Column="1" Margin="0,3"
-                             Background="White" BorderBrush="{StaticResource ControlBorderBrush}" />
-
-                <TextBlock Text="设备名" Grid.Row="3" Margin="0,8,8,0" Foreground="{StaticResource MutedBrush}" />
-                <TextBox Text="{Binding DeviceName}" Grid.Row="3" Grid.Column="1" Margin="0,8,0,3" />
-            </Grid>
-
-            <TextBlock Text="下载与限额" FontSize="14" FontWeight="SemiBold" Margin="0,14,0,6" />
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="110" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-
-                <TextBlock Text="下载目录" Foreground="{StaticResource MutedBrush}" />
-                <TextBox Text="{Binding DownloadDir}" Grid.Row="0" Grid.Column="1" />
-                <Button Content="浏览…" Grid.Row="0" Grid.Column="2" Click="BrowseDownloadDir_Click" Margin="6,0,0,0" />
-
-                <TextBlock Text="单文件上限 (MB)" Grid.Row="1" Margin="0,8,8,0" Foreground="{StaticResource MutedBrush}" />
-                <TextBox Text="{Binding MaxFileMb}" Grid.Row="1" Grid.Column="1" Margin="0,8,0,0" />
-
-                <CheckBox Content="发送成功通知" IsChecked="{Binding NotifyOnSendSuccess}" Grid.Row="2"
-                          Grid.Column="1" Margin="0,8,0,0" />
-            </Grid>
-
-            <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
-                <Button Content="测试连接" Click="TestConnection_Click" FontWeight="SemiBold" Margin="0" />
-                <Button Content="保存" Style="{StaticResource AccentButton}" Click="Save_Click" FontWeight="SemiBold" />
-                <Button Content="取消" Click="Cancel_Click" />
-            </StackPanel>
-
-            <TextBlock Text="维护" FontSize="14" FontWeight="SemiBold" Margin="0,16,0,6" />
-            <StackPanel Orientation="Horizontal">
-                <Button Content="清理 90 天前远端记录" Click="MaintainRemote_Click" Margin="0" />
-                <Button Content="重试被拒绝条目" Click="RetryRejected_Click" />
-            </StackPanel>
-            <TextBlock Text="{Binding MaintenanceInfo}" Foreground="{StaticResource MutedBrush}" Margin="0,6,0,0"
-                       TextWrapping="Wrap" />
-
-            <TextBlock Text="{Binding TestResult}" Margin="0,12,0,0" TextWrapping="Wrap"
-                       Foreground="{StaticResource AccentBrush}" />
-        </StackPanel>
+    <Border Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+    <Grid x:Name="Root" Background="{StaticResource WindowTint}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="44" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <DockPanel>
+            <Button DockPanel.Dock="Right" Style="{StaticResource CloseCaptionButton}" Click="Cancel_Click" VerticalAlignment="Top" />
+            <Image Source="pack://application:,,,/MiniDrop.Windows;component/app.ico" Width="18" Height="18" Margin="17,0,9,0" RenderOptions.BitmapScalingMode="HighQuality" />
+            <TextBlock Text="MiniDrop 设置" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </DockPanel>
+        <Grid Grid.Row="1" Margin="12,2,14,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="134" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <ListBox x:Name="Navigation" SelectedIndex="0" ItemContainerStyle="{StaticResource SettingsItem}"
+                     AutomationProperties.Name="设置分类" Background="Transparent" BorderThickness="0" Padding="0"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" Margin="0,0,10,0">
+                <ListBoxItem Tag="&#xE753;" Content="连接" />
+                <ListBoxItem Tag="&#xE713;" Content="偏好设置" />
+                <ListBoxItem Tag="&#xE9F5;" Content="数据维护" />
+                <ListBoxItem Tag="&#xE765;" Content="快捷键" ToolTip="快捷键 (F1)" />
+            </ListBox>
+            <Border Grid.Column="1" Style="{StaticResource Surface}" Padding="2,4">
+                <ScrollViewer x:Name="ContentScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <Grid Margin="19,13,19,10">
+                        <StackPanel x:Name="ConnectionPanel">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedIndex, ElementName=Navigation}" Value="0"><Setter Property="Visibility" Value="Visible" /></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="WebDAV 连接" Style="{StaticResource Section}" />
+                            <TextBlock Text="服务器地址" Style="{StaticResource Field}" />
+                            <TextBox Text="{Binding RootUrl, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="服务器地址" />
+                            <TextBlock Text="所有设备使用同一个 HTTPS 目录。" Style="{StaticResource Hint}" />
+                            <TextBlock Text="账号" Style="{StaticResource Field}" Margin="0,15,0,5" />
+                            <TextBox Text="{Binding Account, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="账号" />
+                            <TextBlock Text="应用密码" Style="{StaticResource Field}" Margin="0,15,0,5" />
+                            <Grid>
+                                <PasswordBox x:Name="PasswordBox" AutomationProperties.Name="应用密码" />
+                                <TextBlock x:Name="PasswordHint" Text="{Binding PasswordPlaceholder}" Style="{StaticResource Secondary}"
+                                           Margin="12,0" VerticalAlignment="Center" IsHitTestVisible="False" />
+                            </Grid>
+                            <TextBlock Text="坚果云用户可在网页版的「安全选项」中生成应用密码。" Style="{StaticResource Hint}" />
+                            <Button Click="TestConnection_Click" HorizontalAlignment="Left" Margin="0,18,0,0" Padding="14,5">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE703;" Style="{StaticResource Glyph}" Margin="0,0,8,0" />
+                                    <TextBlock Text="测试连接" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                        <StackPanel x:Name="PreferencesPanel">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedIndex, ElementName=Navigation}" Value="1"><Setter Property="Visibility" Value="Visible" /></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="偏好设置" Style="{StaticResource Section}" />
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="132" /></Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,12,0">
+                                    <TextBlock Text="设备名称" Style="{StaticResource Field}" />
+                                    <TextBox Text="{Binding DeviceName, UpdateSourceTrigger=PropertyChanged}" MaxLength="32" AutomationProperties.Name="设备名称" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="外观" Style="{StaticResource Field}" />
+                                    <ComboBox x:Name="ThemeChoice" SelectedValue="{Binding Theme}" SelectedValuePath="Tag" AutomationProperties.Name="外观">
+                                        <ComboBoxItem Tag="System" Content="跟随系统" />
+                                        <ComboBoxItem Tag="Light" Content="浅色" />
+                                        <ComboBoxItem Tag="Dark" Content="深色" />
+                                    </ComboBox>
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock Text="下载目录" Style="{StaticResource Field}" Margin="0,13,0,5" />
+                            <DockPanel>
+                                <Button Content="浏览" DockPanel.Dock="Right" Click="BrowseDownloadDir_Click" Margin="8,0,0,0" />
+                                <TextBox Text="{Binding DownloadDir, UpdateSourceTrigger=PropertyChanged}" ToolTip="{Binding DownloadDir}" AutomationProperties.Name="下载目录" />
+                            </DockPanel>
+                            <DockPanel Margin="0,13,0,0">
+                                <TextBlock Text="MB" DockPanel.Dock="Right" Style="{StaticResource Secondary}" Margin="8,0,0,0" />
+                                <TextBox Text="{Binding MaxFileMb, UpdateSourceTrigger=PropertyChanged}" Width="84" DockPanel.Dock="Right"
+                                         AutomationProperties.Name="单文件上限，单位 MB" />
+                                <TextBlock Text="单文件大小上限" VerticalAlignment="Center" FontSize="13" />
+                            </DockPanel>
+                            <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,15,0,9" />
+                            <CheckBox Content="使用 Ctrl+Enter 发送，Enter 换行" IsChecked="{Binding SendWithCtrlEnter}" />
+                            <CheckBox Content="加入发送队列时通知" IsChecked="{Binding NotifyOnSendSuccess}" />
+                            <CheckBox Content="发送失败时通知" IsChecked="{Binding NotifyOnSendFailure}" />
+                            <TextBlock Style="{StaticResource Hint}" Text="展开输入框时，按 Enter 换行，Ctrl+Enter 发送。" />
+                            <TextBlock Style="{StaticResource Hint}" Text="按 F1 查看全部快捷键。" />
+                        </StackPanel>
+                        <StackPanel x:Name="MaintenancePanel">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedIndex, ElementName=Navigation}" Value="2"><Setter Property="Visibility" Value="Visible" /></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="数据维护" Style="{StaticResource Section}" />
+                            <TextBlock Text="清理过期投递" FontWeight="SemiBold" />
+                            <TextBlock Style="{StaticResource Hint}" Text="清理服务器上已满 90 天的投递和附件。收藏也会到期，本机原文件保留。" />
+                            <TextBlock Text="{Binding MaintenanceInfo}" Style="{StaticResource Hint}" />
+                            <Button Content="清理远端记录" Click="MaintainRemote_Click" HorizontalAlignment="Left"
+                                    IsEnabled="{Binding CanMaintain}" Margin="0,14,0,0" />
+                            <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,20" />
+                            <TextBlock Text="重试异常记录" FontWeight="SemiBold" />
+                            <TextBlock Style="{StaticResource Hint}" Text="清除连续读取失败的标记。下次刷新时会重新尝试读取这些投递。" />
+                            <Button Content="清除失败标记" Click="RetryRejected_Click" HorizontalAlignment="Left" Margin="0,14,0,0" />
+                        </StackPanel>
+                        <StackPanel x:Name="ShortcutPanel">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedIndex, ElementName=Navigation}" Value="3"><Setter Property="Visibility" Value="Visible" /></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="快捷键" Style="{StaticResource Section}" />
+                            <TextBlock Text="投递箱" Style="{StaticResource ShortcutGroup}" Margin="0,0,0,5" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="显示或隐藏窗口" Tag="Ctrl+Shift+D" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="搜索本机记录" Tag="Ctrl+F" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="按标签顺序切换分类" Tag="Ctrl+1 至 6" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="刷新投递" Tag="F5" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="切换列表和输入框" Tag="F6" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="打开下载目录" Tag="Ctrl+J" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="打开设置" Tag="Ctrl+," />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="查看快捷键" Tag="F1" />
+                            <TextBlock Text="编辑草稿" Style="{StaticResource ShortcutGroup}" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="添加文件" Tag="Ctrl+O" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="粘贴文字、文件或截图" Tag="Ctrl+V" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="展开或收起输入框" Tag="Ctrl+Shift+E" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="普通输入框发送" Tag="{Binding SendKey}" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="展开时发送" Tag="Ctrl+Enter" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="换行" Tag="Shift+Enter" />
+                            <TextBlock Text="选中卡片后" Style="{StaticResource ShortcutGroup}" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="选择上一条或下一条" Tag="↑ / ↓" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="展开或收起长文" Tag="空格" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="复制全文或唯一附件" Tag="Ctrl+C" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="复制全部附件" Tag="Ctrl+Shift+C" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="收藏或取消收藏" Tag="Ctrl+D" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="查看筛选结果的上下文" Tag="Ctrl+Enter" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="打开唯一附件" Tag="Enter" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="下载收到的附件或取消" Tag="Ctrl+S" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="打开删除确认" Tag="Delete" />
+                            <TextBlock Text="图片预览" Style="{StaticResource ShortcutGroup}" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="切换本机图片" Tag="← / →" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="放大或缩小" Tag="+ / −" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="适应窗口或原始大小" Tag="0 / 1" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="复制原文件" Tag="Ctrl+C" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="退出预览" Tag="Esc" />
+                        </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+            </Border>
         </Grid>
+        <DockPanel Grid.Row="2" Margin="18,14,14,16">
+            <Button Content="保存" DockPanel.Dock="Right" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"
+                    Click="Save_Click" MinWidth="88" Margin="8,0,0,0" VerticalAlignment="Center" />
+            <Button Content="取消" IsCancel="True" DockPanel.Dock="Right" Click="Cancel_Click" MinWidth="88" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding TestResult}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0" FontSize="13" AutomationProperties.LiveSetting="Polite">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                        <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding HasError}" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
+        </DockPanel>
+    </Grid>
     </Border>
 </Window>

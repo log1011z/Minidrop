@@ -22,6 +22,18 @@ public sealed class UploadPump(
     private readonly FileDao _files = new(db);
     private readonly JobDao _jobs = new(db);
 
+    /// <summary>切换数据集时暂停领取任务，已有上传时由设置页提示用户稍后再试。</summary>
+    public bool TrySwitchDataset(Action change)
+    {
+        if (!_single.Wait(0)) return false;
+        try
+        {
+            change();
+            return true;
+        }
+        finally { _single.Release(); }
+    }
+
     public void Wake()
     {
         // 信号已挂起时无需再唤醒（合并语义）；满计数时 Release 会抛异常，必须吞掉
@@ -32,6 +44,7 @@ public sealed class UploadPump(
 
     /// <summary>UI/宿主可挂接该事件做进度刷新等副作用。</summary>
     public event Action? WakeRequested;
+    public event Action? UploadFailed;
 
     /// <summary>启动宿主后台循环：唯一消费者。等待 Wake 信号或最近 retry_wait 到期，二者任一触发即消费队列。</summary>
     public void StartBackgroundLoop(CancellationToken ct)
@@ -45,9 +58,10 @@ public sealed class UploadPump(
                 {
                     // 等待：Wake 信号，或最早 retry_wait 任务到期（§4.3 到期自动重排）
                     var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    var due = _jobs.NextRetryWaitAt(now);
+                    // drain 返回后刚到期的任务也要立即唤醒，不能只查未来时间。
+                    var due = _jobs.NextRetryWaitAt(0);
                     var wait = due is { } d
-                        ? TimeSpan.FromMilliseconds(Math.Max(0, d - now))
+                        ? TimeSpan.FromMilliseconds(Math.Clamp(d - now, 0, int.MaxValue))
                         : Timeout.InfiniteTimeSpan;
                     try
                     {
@@ -121,9 +135,9 @@ public sealed class UploadPump(
         }
         catch (OperationCanceledException) when (regCt.IsCancellationRequested)
         {
-            // 用户删除消息：job 可能已被删除流程处理；这里兜底复位
+            // 删除正在等待上传停止，不能在下一轮循环中重新领取这条任务。
             _files.SetStateBulk(null!, messageId, FileStates.Uploading, FileStates.Pending);
-            _jobs.SetState(messageId, JobState.Queued, job.Attempts, null);
+            _jobs.SetState(messageId, JobState.Failed, job.Attempts, null, errorMessage: "上传已取消");
         }
         catch (OperationCanceledException)
         {
@@ -134,8 +148,7 @@ public sealed class UploadPump(
         catch (Exception e)
         {
             log.Error("pump", $"unexpected {e.GetType().Name}");
-            _jobs.SetState(messageId, JobState.Failed, job.Attempts + 1, null,
-                errorCode: ErrorCodes.Protocol, errorMessage: "内部错误");
+            FailJob(job, ErrorCodes.Protocol, "内部错误", null);
         }
         finally
         {
@@ -158,6 +171,22 @@ public sealed class UploadPump(
             return;
         }
 
+        FileInfo? CheckSource(FileRow file)
+        {
+            if (file.SourcePath is null || !File.Exists(file.SourcePath))
+            {
+                FailJob(job, ErrorCodes.SourceMissing, $"找不到「{file.Name}」，请还原到原位置后重试", null);
+                return null;
+            }
+            var fi = new FileInfo(file.SourcePath);
+            if (fi.Length != file.Size || new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() != file.SourceModifiedAt)
+            {
+                FailJob(job, ErrorCodes.SourceChanged, $"「{file.Name}」已修改，请还原原件或重新投递", null);
+                return null;
+            }
+            return fi;
+        }
+
         // Partial bytes from a previous failed PUT are not committed and will be sent again.
         long completed = files.Where(f => f.State == FileStates.Uploaded).Sum(f => f.Size);
         _jobs.SetProgress(job.MessageId, completed);
@@ -167,18 +196,8 @@ public sealed class UploadPump(
             if (file.State == FileStates.Uploaded)
                 continue;
 
-            // 源文件核对（上传前）
-            if (file.SourcePath is null || !File.Exists(file.SourcePath))
-            {
-                FailJob(job, ErrorCodes.SourceMissing, "原文件不存在或已移动", null);
-                return;
-            }
-            var fi = new FileInfo(file.SourcePath);
-            if (fi.Length != file.Size || new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() != file.SourceModifiedAt)
-            {
-                FailJob(job, ErrorCodes.SourceChanged, "文件在发送后发生变化，请重新发送", null);
-                return;
-            }
+            var fi = CheckSource(file);
+            if (fi is null) return;
 
             _files.SetState(file.FileId, FileStates.Uploading);
             var throttled = new ProgressThrottle(job.MessageId, completed, _jobs);
@@ -209,19 +228,7 @@ public sealed class UploadPump(
 
         // 发布前再核对源文件（前后核对，Windows）
         foreach (var file in files)
-        {
-            if (file.SourcePath is null || !File.Exists(file.SourcePath))
-            {
-                FailJob(job, ErrorCodes.SourceChanged, "文件在发送后发生变化，请重新发送", null);
-                return;
-            }
-            var fi = new FileInfo(file.SourcePath);
-            if (fi.Length != file.Size || new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() != file.SourceModifiedAt)
-            {
-                FailJob(job, ErrorCodes.SourceChanged, "文件在发送后发生变化，请重新发送", null);
-                return;
-            }
-        }
+            if (CheckSource(file) is null) return;
 
         // 结构化行 → JSON → PUT（commit）
         var draft = new MessageJson.Draft(
@@ -300,6 +307,7 @@ public sealed class UploadPump(
     {
         _jobs.SetState(job.MessageId, JobState.Failed, job.Attempts + 1, null, errorCode: code, errorMessage: detail);
         log.Error("pump", $"failed code={code}");
+        UploadFailed?.Invoke();
     }
 
     private static string Describe(DavResult r) => r.Status switch

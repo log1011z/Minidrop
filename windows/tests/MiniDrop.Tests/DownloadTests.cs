@@ -15,17 +15,15 @@ public class DownloadTests : IDisposable
         var content = AppHarness.Bytes(2048, 0x3C);
         var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)).ToLowerInvariant();
         var fileId = Guid.NewGuid().ToString("D");
-        var id = Ulid.NewAt(Sep1.AddMilliseconds(1).ToUnixTimeMilliseconds());
+        var id = Ulid.New();
         _h.Server.PutFile($"/MiniDrop/files/{fileId}", content);
-        _h.SeedRemoteMessage("2026-09", id, "带附件",
+        _h.SeedRemoteMessage(UlidClock.MonthOf(id), id, "带附件",
         [
             new MessageJson.DraftFile(fileId, "报告.pdf", content.Length, "application/pdf", sha),
         ]);
         await _h.Sync.RefreshAsync(_ct);
         return (id, fileId, content);
     }
-
-    private static readonly DateTimeOffset Sep1 = new(2026, 9, 1, 0, 0, 0, TimeSpan.Zero);
 
     [Fact]
     public async Task Download_VerifiesSha_AndCachesAtomically()
@@ -57,6 +55,19 @@ public class DownloadTests : IDisposable
         Assert.Equal("文件校验失败，请重试", error);
         Assert.Equal(FileStates.Failed, _h.Files.Get(fileId)!.State);
         Assert.False(File.Exists(Path.Combine(_h.Options.DownloadDir, file.FileId + ".part")));
+    }
+
+    [Fact]
+    public async Task Download_RateLimitAndMissingFileOfferDifferentNextSteps()
+    {
+        var (_, fileId, _) = await SeedIncomingFile();
+        _h.Server.FailNext("GET", 429, 1);
+        var limited = await _h.Download.DownloadAsync(fileId, _ct);
+        Assert.Contains("频繁", limited.ErrorText);
+        _h.Server.FailNext("GET", 404, 1);
+        var missing = await _h.Download.DownloadAsync(fileId, _ct);
+        Assert.Contains("刷新", missing.ErrorText);
+        Assert.Equal(DownloadService.DownloadStep.Completed, (await _h.Download.DownloadAsync(fileId, _ct)).Step);
     }
 
     [Fact]
@@ -97,6 +108,96 @@ public class DownloadTests : IDisposable
         Assert.Equal(DownloadService.DownloadStep.Failed, step);
         Assert.Equal(FileStates.Remote, _h.Files.Get(fileId)!.State);
         Assert.Empty(Directory.GetFiles(_h.Options.DownloadDir, "*.part"));
+    }
+
+    private sealed class CancelOnProgress(CancellationTokenSource cancel) : IProgress<long>
+    {
+        public long Bytes { get; private set; }
+        public void Report(long value)
+        {
+            Bytes = value;
+            if (value > 0) cancel.Cancel();
+        }
+    }
+
+    [Fact]
+    public async Task Download_CancelAfterProgress_CanRetryFromRemote()
+    {
+        var (_, fileId, content) = await SeedIncomingFile();
+        using var cancel = new CancellationTokenSource();
+        var progress = new CancelOnProgress(cancel);
+        var result = await _h.Download.DownloadAsync(fileId, cancel.Token, progress);
+
+        Assert.InRange(progress.Bytes, 1, content.Length);
+        Assert.Equal(DownloadService.DownloadStep.Failed, result.Step);
+        Assert.Null(result.ErrorText);
+        Assert.Equal(FileStates.Remote, _h.Files.Get(fileId)!.State);
+        Assert.False(_h.Transfers.IsDownloading(fileId));
+        Assert.Empty(Directory.GetFiles(_h.Options.DownloadDir));
+
+        var retry = await _h.Download.DownloadAsync(fileId, _ct);
+        Assert.Equal(DownloadService.DownloadStep.Completed, retry.Step);
+        Assert.Equal(content, await File.ReadAllBytesAsync(_h.Files.Get(fileId)!.CachePath!));
+    }
+
+    [Fact]
+    public async Task EditedDownload_RetrievesOriginalBesideLocalVersion()
+    {
+        var (_, fileId, content) = await SeedIncomingFile();
+        await _h.Download.DownloadAsync(fileId, _ct);
+        var cached = _h.Files.Get(fileId)!;
+        Assert.Equal(File.GetLastWriteTimeUtc(cached.CachePath!).Ticks, cached.CacheModifiedAt);
+        var edited = AppHarness.Bytes(content.Length, 0x55);
+        await File.WriteAllBytesAsync(cached.CachePath!, edited);
+        File.SetLastWriteTimeUtc(cached.CachePath!, DateTime.UtcNow.AddMinutes(-1));
+        Assert.False(DownloadService.HasCachedCopy(cached));
+        var result = await _h.Download.DownloadAsync(fileId, _ct);
+        Assert.Equal(DownloadService.DownloadStep.Completed, result.Step);
+        Assert.Equal(content, await File.ReadAllBytesAsync(_h.Files.Get(fileId)!.CachePath!));
+        Assert.Equal(edited, await File.ReadAllBytesAsync(cached.CachePath!));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Cleanup_RemovesOnlyUnchangedDownloads(bool expired, bool edited)
+    {
+        var (message, fileId, _) = await SeedIncomingFile();
+        await _h.Download.DownloadAsync(fileId, _ct);
+        var path = _h.Files.Get(fileId)!.CachePath!;
+        if (edited) await File.AppendAllTextAsync(path, "本机编辑");
+        if (expired) _h.Recovery.LocalCleanup(DateTimeOffset.UtcNow.AddDays(92));
+        else
+        {
+            _h.SeedRemoteTombstone(UlidClock.MonthOf(message), message);
+            await _h.Sync.RefreshAsync(_ct);
+        }
+        Assert.False(_h.Messages.Exists(message));
+        Assert.Equal(edited, File.Exists(path));
+    }
+
+    [Fact]
+    public async Task ExistingDownloads_SurviveSchemaUpgradeAndRemainReadable()
+    {
+        var (message, fileId, _) = await SeedIncomingFile();
+        await _h.Download.DownloadAsync(fileId, _ct);
+        var path = _h.Files.Get(fileId)!.CachePath!;
+        string database;
+        using (var connection = _h.Db.OpenConnection())
+        {
+            database = connection.DataSource;
+            using var sql = connection.CreateCommand();
+            sql.CommandText = "ALTER TABLE files DROP COLUMN cache_modified_at";
+            sql.ExecuteNonQuery();
+        }
+        using var migrated = new Database(database);
+        var previous = new FileDao(migrated).Get(fileId)!;
+        Assert.Null(previous.CacheModifiedAt);
+        Assert.True(DownloadService.HasCachedCopy(previous));
+        _h.Sync.DeleteLocalMessage(message);
+        Assert.True(File.Exists(path));
     }
 
     [Fact]

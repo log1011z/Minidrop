@@ -1,260 +1,363 @@
 package com.minidrop.app.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.minidrop.app.MiniDropApp
-import com.minidrop.app.data.SettingsStore
+import com.minidrop.app.core.RemotePaths
+import com.minidrop.app.data.AppTheme
+import com.minidrop.app.sync.SafeDownloads
+import com.minidrop.app.webdav.DavStatus
 import com.minidrop.app.webdav.WebDavClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-/** 设置（§11）：测试连接成功才保存；变更行为按 §11.3。 */
-@OptIn(ExperimentalMaterial3Api::class)
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as MiniDropApp
         enableEdgeToEdge()
         setContent {
-            MiniDropTheme {
-                Surface {
-                    SettingsScreen(app = app, onFinish = { finish() })
-                }
-            }
+            var ready by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { app.awaitReady(); ready = true }
+            if (ready) SettingsScreen(app) { finish() }
         }
+    }
+}
+
+@Composable
+private fun SettingsSection(icon: ImageVector, title: String, content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 10.dp))
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+internal fun SettingsScreen(app: MiniDropApp, onFinish: () -> Unit) {
+    var theme by rememberSaveable { mutableStateOf(app.settingsSnapshot.theme) }
+    MiniDropTheme(theme.isDark()) {
+        SettingsForm(app, theme, { theme = it }, onFinish)
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsScreen(app: MiniDropApp, onFinish: () -> Unit) {
+private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) -> Unit, onFinish: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var rootUrl by remember { mutableStateOf(app.settingsSnapshot.rootUrl) }
-    var account by remember { mutableStateOf(app.settingsSnapshot.account) }
-    var password by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf(app.settingsSnapshot.deviceName) }
-    var maxFileMb by remember { mutableStateOf((app.settingsSnapshot.maxFileBytes / (1024 * 1024)).toString()) }
-    var status by remember { mutableStateOf("") }
-    var testing by remember { mutableStateOf(false) }
-    var originalAccount by remember { mutableStateOf(app.settingsSnapshot.account) }
-    val originalRootUrl = remember { app.settingsSnapshot.rootUrl }
+    val focus = LocalFocusManager.current
+    var page by rememberSaveable { mutableIntStateOf(0) }
+    val scroll = rememberScrollState()
+    LaunchedEffect(page) { scroll.scrollTo(0) }
+    val original = remember { app.settingsSnapshot }
     val originalPassword = remember { app.passwordSnapshot.orEmpty() }
-    var downloadDirName by remember {
-        mutableStateOf(
-            app.settingsSnapshot.downloadTreeUri
-                ?.let { com.minidrop.app.sync.SafeDownloads.treeDisplayName(it) }
-                ?: "应用私有目录",
-        )
+    var rootUrl by rememberSaveable { mutableStateOf(original.rootUrl) }
+    var account by rememberSaveable { mutableStateOf(original.account) }
+    var password by remember { mutableStateOf("") }
+    var reveal by remember { mutableStateOf(false) }
+    var deviceName by rememberSaveable { mutableStateOf(original.deviceName) }
+    var maxFileMb by rememberSaveable { mutableStateOf((original.maxFileBytes / (1024 * 1024)).toString()) }
+    var downloadTree by rememberSaveable { mutableStateOf(original.downloadTreeUri) }
+    var status by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmSwitch by remember { mutableStateOf(false) }
+    var confirmCleanup by remember { mutableStateOf(false) }
+    val server = remember(rootUrl) { directoryUrl(rootUrl) }
+    val previous = remember { directoryUrl(original.rootUrl) }
+    val normalized = server?.toString() ?: rootUrl.trim()
+    val datasetChanged = account.trim() != original.account || server != previous
+    val switching = original.isConfigured && datasetChanged
+    val reusePassword = server != null && previous != null && server.host == previous.host &&
+        server.port == previous.port && account.trim() == original.account && originalPassword.isNotEmpty()
+    val credential = if (password.isEmpty() && reusePassword) originalPassword else password
+    val pickTree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) downloadTree = uri.toString()
     }
-    val pickTree = rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val saved = runCatching {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                    )
-                    app.settings.saveDownloadTree(uri.toString())
-                }
-                if (saved.isFailure) {
-                    status = "下载目录保存失败，请重新选择"
-                    return@launch
-                }
-                downloadDirName = com.minidrop.app.sync.SafeDownloads.treeDisplayName(uri.toString())
-                    ?: uri.lastPathSegment
-                    ?: "已选择"
-                status = "下载目录已更新：新下载的文件将保存到所选目录"
-            }
+
+    fun fail(message: String) { status = message; error = true }
+    fun runAction(message: String, action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        error = false
+        status = message
+        scope.launch {
+            try { action() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { fail("操作失败，请检查连接或目录权限") }
+            finally { busy = false }
         }
     }
 
+    fun save() = runAction("正在保存…") {
+        val mb = maxFileMb.toLongOrNull()
+        if (mb == null || mb !in 1L..Long.MAX_VALUE / (1024 * 1024)) {
+            page = 1
+            return@runAction fail("请填写有效的单文件上限")
+        }
+        if (deviceName.isBlank()) {
+            page = 1
+            return@runAction fail("请填写设备名称")
+        }
+        val connectionChanged = datasetChanged || credential != originalPassword
+        if (connectionChanged) {
+            status = "正在测试连接…"
+            testConnection(normalized, account.trim(), credential)?.let {
+                page = 0
+                return@runAction fail(it)
+            }
+        }
+        suspend fun persist() {
+            if (downloadTree != original.downloadTreeUri) {
+                downloadTree?.let {
+                    context.contentResolver.takePersistableUriPermission(Uri.parse(it),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                }
+            }
+            app.settings.save(normalized, account.trim(), deviceName.trim(), mb * 1024 * 1024,
+                original.notifyOnSend, downloadTree, password.takeIf { it.isNotBlank() }, theme)
+        }
+        if (switching) {
+            if (!app.switchDataset { persist() }) return@runAction fail("请等待同步和传输完成后再切换账号")
+        } else {
+            persist()
+            if (connectionChanged) app.refreshCredentials()
+        }
+        onFinish()
+    }
+
+    BackHandler(enabled = busy) { }
     Scaffold(
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .wrapContentWidth().widthIn(max = 680.dp).imePadding(),
         topBar = {
-            TopAppBar(title = { Text("设置") })
+            Column {
+                TopAppBar(
+                    title = { Text("设置", fontWeight = FontWeight.SemiBold) },
+                    navigationIcon = {
+                        IconButton(onClick = onFinish, enabled = !busy) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+                MiniDropTabs(listOf("连接", "偏好设置", "数据维护"), page, enabled = !busy) {
+                    if (it != page) {
+                        focus.clearFocus()
+                        reveal = false
+                        status = ""
+                        page = it
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            Surface {
+                Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
+                    if (status.isNotBlank()) Text(status, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (page == 0) OutlinedButton(
+                            enabled = !busy, shape = RoundedCornerShape(7.dp), modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            onClick = {
+                                runAction("正在测试连接…") {
+                                    val problem = testConnection(normalized, account.trim(), credential)
+                                    if (problem == null) status = "连接成功" else fail(problem)
+                                }
+                            },
+                        ) { Text("测试连接") }
+                        else OutlinedButton(onClick = onFinish, enabled = !busy,
+                            shape = RoundedCornerShape(7.dp), modifier = Modifier.weight(1f)) { Text("取消") }
+                        Button(enabled = !busy, shape = RoundedCornerShape(7.dp), modifier = Modifier.weight(1f),
+                            onClick = { if (switching) confirmSwitch = true else save() }) { Text("保存") }
+                    }
+                }
+            }
         },
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            OutlinedTextField(
-                value = rootUrl, onValueChange = { rootUrl = it },
-                label = { Text("WebDAV 根 URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            )
-            OutlinedTextField(
-                value = account, onValueChange = { account = it },
-                label = { Text("账号（坚果云）") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            )
-            OutlinedTextField(
-                value = password, onValueChange = { password = it },
-                label = { Text("应用密码" + if (app.passwordSnapshot != null) "（已保存，留空则不变）" else "") },
-                modifier = Modifier.fillMaxWidth(), singleLine = true,
-                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-            )
-            OutlinedTextField(
-                value = deviceName, onValueChange = { deviceName = it.take(32) },
-                label = { Text("设备名") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            )
-            OutlinedTextField(
-                value = maxFileMb, onValueChange = { maxFileMb = it.filter { c -> c.isDigit() } },
-                label = { Text("单文件上限 (MB)") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("下载目录", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        downloadDirName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (page == 0) SettingsSection(Icons.Filled.CloudQueue, "WebDAV 连接") {
+                Text("在需要同步的设备上使用同一个 HTTPS 目录。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(rootUrl, { rootUrl = it.trim(); status = "" }, label = { Text("服务器地址") },
+                    modifier = Modifier.fillMaxWidth(), maxLines = 3, enabled = !busy,
+                    textStyle = MaterialTheme.typography.bodyMedium,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
+                OutlinedTextField(account, { account = it; status = "" }, label = { Text("账号") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next))
+                OutlinedTextField(password, { password = it; status = "" },
+                    label = { Text(if (reusePassword && password.isEmpty()) "应用密码（已保存）" else "应用密码") },
+                    placeholder = { if (reusePassword) Text("留空保持不变") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { reveal = !reveal }, enabled = !busy) {
+                            Icon(if (reveal) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                if (reveal) "隐藏应用密码" else "显示应用密码")
+                        }
+                    })
+                Text("坚果云用户可在网页版的「安全选项」中生成应用密码。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (page == 1) SettingsSection(Icons.Filled.Palette, "外观") {
+                if (LocalDensity.current.fontScale > 1.3f) Column(Modifier.selectableGroup()) {
+                    AppTheme.entries.forEach { choice ->
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
+                            selected = choice == theme, enabled = !busy, role = Role.RadioButton,
+                            onClick = { onTheme(choice) },
+                        ), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = choice == theme, onClick = null, enabled = !busy)
+                            Text(choice.label, modifier = Modifier.padding(start = 12.dp))
+                        }
+                    }
+                } else SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    AppTheme.entries.forEachIndexed { index, choice ->
+                        SegmentedButton(selected = choice == theme, enabled = !busy, onClick = { onTheme(choice) },
+                            shape = SegmentedButtonDefaults.itemShape(index, AppTheme.entries.size),
+                            icon = {},
+                        ) { Text(choice.label, style = MaterialTheme.typography.labelLarge) }
+                    }
                 }
-                OutlinedButton(onClick = { pickTree.launch(null) }) { Text("选择目录") }
             }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    enabled = !testing,
-                    onClick = {
-                        scope.launch {
-                            testing = true
-                            status = "正在测试连接…"
-                            val (ok, error) = testConnection(rootUrl, account, password.ifBlank { app.passwordSnapshot ?: "" })
-                            status = if (ok) "测试成功 ✓" else (error ?: "测试失败")
-                            testing = false
-                        }
-                    },
-                ) { Text("测试连接") }
-
-                Button(
-                    enabled = !testing,
-                    onClick = {
-                        scope.launch {
-                            testing = true
-                            val effectivePassword = password.ifBlank { app.passwordSnapshot ?: "" }
-                            val connectionChanged = rootUrl.trim() != originalRootUrl ||
-                                account.trim() != originalAccount || effectivePassword != originalPassword
-                            if (connectionChanged) {
-                                val (ok, error) = testConnection(rootUrl, account, effectivePassword)
-                                if (!ok) {
-                                    status = error ?: "保存失败：连接测试未通过"
-                                    testing = false
-                                    return@launch
-                                }
-                            }
-                            // 数据集切换确认（§11.3）
-                            val accountChanged = account.trim() != originalAccount && originalAccount.isNotBlank()
-                            if (accountChanged) {
-                                status = "账号变更将清空本地索引（下次刷新重新拉取）"
-                            }
-                            val normalized = try {
-                                WebDavClient.normalizeRootUrl(rootUrl)
-                            } catch (_: IllegalArgumentException) {
-                                status = "只允许 HTTPS 根 URL"
-                                testing = false
-                                return@launch
-                            }
-                            app.settings.save(
-                                rootUrl = normalized,
-                                account = account.trim(),
-                                deviceName = deviceName.trim().ifBlank { "Android" },
-                                maxFileBytes = (maxFileMb.toLongOrNull() ?: 500).coerceAtLeast(1) * 1024 * 1024,
-                                notifyOnSend = true,
-                            )
-                            if (password.isNotBlank()) app.settings.savePassword(password)
-                            if (connectionChanged) app.refreshCredentials()
-                            originalAccount = account.trim()
-                            status = "已保存 ✓"
-                            testing = false
-                            onFinish()
-                        }
-                    },
-                ) { Text("保存") }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = {
-                    scope.launch {
-                        val outcome = app.maintenance.maintain()
-                        status = if (outcome.scanError) "维护失败，请检查网络" else "已清理 ${outcome.processed} 条远端记录"
+            if (page == 1) SettingsSection(Icons.Filled.FolderOpen, "设备与下载") {
+                OutlinedTextField(deviceName, { deviceName = it.take(32) }, label = { Text("设备名称") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !busy)
+                OutlinedTextField(maxFileMb, { maxFileMb = it.filter(Char::isDigit) },
+                    label = { Text("单文件上限 (MB)") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("下载目录", style = MaterialTheme.typography.bodyMedium)
+                        Text(downloadTree?.let { SafeDownloads.treeDisplayName(it) ?: "已选择目录" } ?: "应用私有目录",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                }) { Text("清理 90 天前远端记录") }
-
-                OutlinedButton(onClick = {
-                    scope.launch {
+                    TextButton(onClick = { pickTree.launch(null) }, enabled = !busy) { Text("选择目录") }
+                }
+                if (downloadTree != null) TextButton(onClick = { downloadTree = null }, enabled = !busy) { Text("恢复应用私有目录") }
+            }
+            if (page == 2) SettingsSection(Icons.Filled.Storage, "数据维护") {
+                Text("远端投递和附件保留 90 天，收藏也会到期。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!original.isConfigured || datasetChanged) Text("请先保存 WebDAV 连接，再清理远端记录。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(enabled = !busy && original.isConfigured && !datasetChanged,
+                    onClick = { confirmCleanup = true }) { Text("清理过期投递") }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text("清除连续读取失败的标记，下次刷新时重新尝试。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(enabled = !busy, onClick = {
+                    runAction("正在重置…") {
                         app.db.rejectedDao().clearQuarantine()
-                        status = "已清除拒绝标记，下次刷新将重新尝试"
+                        status = "已清除失败标记，下次刷新时将重试"
                     }
-                }) { Text("重试被拒绝条目") }
-            }
-
-            if (status.isNotBlank()) {
-                Text(status, color = MaterialTheme.colorScheme.primary)
+                }) { Text("重试异常记录") }
             }
         }
+    }
+
+    if (confirmSwitch || confirmCleanup) {
+        fun dismiss() { confirmSwitch = false; confirmCleanup = false }
+        AlertDialog(onDismissRequest = ::dismiss,
+            title = { Text(if (confirmSwitch) "切换到新的投递箱？" else "清理过期投递？") },
+            text = {
+                Column {
+                    Text(account.trim(), fontWeight = FontWeight.SemiBold)
+                    Text(normalized, style = MaterialTheme.typography.bodySmall)
+                    Text(if (confirmSwitch) "将清空本机投递记录、待发送队列、收藏和同步进度。原始文件和原账号的远端记录会保留。"
+                         else "清理此账号中已满 90 天的远端投递和附件，包括收藏。此操作无法撤销。",
+                         modifier = Modifier.padding(top = 12.dp))
+                }
+            },
+            dismissButton = { TextButton(onClick = ::dismiss) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (confirmSwitch) save()
+                    else runAction("正在清理…") {
+                        val result = app.maintenance.maintain()
+                        when {
+                            result.scanError -> fail("已清理 ${result.processed} 条，扫描中断，请重试")
+                            result.failed > 0 -> fail("已清理 ${result.processed} 条，${result.failed} 条失败，请重试")
+                            else -> status = "已清理 ${result.processed} 条远端记录"
+                        }
+                    }
+                    dismiss()
+                }) { Text(if (confirmSwitch) "切换并保存" else "清理", color = MaterialTheme.colorScheme.error) }
+            })
     }
 }
 
-private suspend fun testConnection(rootUrl: String, account: String, password: String): Pair<Boolean, String?> {
-    val normalized = try {
-        WebDavClient.normalizeRootUrl(rootUrl)
-    } catch (_: IllegalArgumentException) {
-        return false to "只允许 HTTPS 根 URL"
-    }
-    val client = WebDavClient(normalized, account, { password }, timeoutSeconds = 15)
-    val (propfind, _) = client.propfindDir("")
-    if (propfind.status == com.minidrop.app.webdav.DavStatus.AUTH_ERROR) return false to "账号或应用密码不可用"
-    if (!propfind.ok && propfind.status != com.minidrop.app.webdav.DavStatus.NOT_FOUND) {
-        return false to "服务不可达：" + (propfind.detail ?: propfind.status.toString())
-    }
-    for (dir in listOf(
-        com.minidrop.app.core.RemotePaths.ITEMS_ROOT,
-        com.minidrop.app.core.RemotePaths.TOMBSTONES_ROOT,
-        com.minidrop.app.core.RemotePaths.FILES_ROOT,
-    )) {
+internal fun directoryUrl(url: String) = (url.trim().trimEnd('/') + "/").toHttpUrlOrNull()?.takeIf {
+    it.isHttps && it.query == null && it.fragment == null && it.username.isEmpty() && it.password.isEmpty()
+}
+
+private suspend fun testConnection(url: String, account: String, password: String): String? {
+    if (directoryUrl(url) == null) return "请填写有效的 HTTPS 目录地址"
+    if (account.isBlank() || password.isBlank()) return "请填写账号和应用密码"
+    val client = WebDavClient(url, account, { password }, timeoutSeconds = 15)
+    val (response, _) = client.propfindDir("")
+    if (response.status == DavStatus.AUTH_ERROR) return "账号或应用密码不可用"
+    if (!response.ok && response.status != DavStatus.NOT_FOUND) return "服务不可达，请检查地址和网络"
+    if (response.status == DavStatus.NOT_FOUND && !client.mkCol("").ok) return "无法创建根目录，请检查写入权限"
+    for (dir in listOf(RemotePaths.ITEMS_ROOT, RemotePaths.TOMBSTONES_ROOT, RemotePaths.FILES_ROOT)) {
         val mk = client.mkCol(dir)
-        if (!mk.ok && mk.httpCode != 405) return false to "无法创建目录 $dir（" + (mk.detail ?: mk.status.toString()) + "）"
+        if (!mk.ok && mk.httpCode != 405) return "无法创建目录 $dir"
     }
-    return true to null
+    return null
 }

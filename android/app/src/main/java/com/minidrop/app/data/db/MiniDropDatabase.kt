@@ -10,6 +10,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Relation
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
@@ -37,6 +38,17 @@ data class MessageEntity(
     val direction: String,
     @ColumnInfo(name = "received_at") val receivedAt: String,
 )
+
+@Entity(
+    tableName = "favorites",
+    foreignKeys = [
+        ForeignKey(
+            entity = MessageEntity::class, parentColumns = ["id"], childColumns = ["message_id"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class FavoriteEntity(@PrimaryKey @ColumnInfo(name = "message_id") val messageId: String)
 
 @Entity(
     tableName = "files",
@@ -118,9 +130,13 @@ data class TimelineRow(
     val receivedAt: String,
     val jobState: String?,
     val jobAttempts: Int?,
+    val jobNextAttemptAt: Long?,
     val jobBytesDone: Long?,
     val jobBytesTotal: Long?,
     val jobErrorCode: String?,
+    val jobErrorMessage: String?,
+    val favorite: Boolean,
+    @Relation(parentColumn = "id", entityColumn = "message_id") val files: List<FileEntity>,
 )
 
 @Dao
@@ -130,6 +146,9 @@ interface MetaDao {
 
     @Query("SELECT value FROM meta WHERE key = :key")
     fun getBlocking(key: String): String?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM meta WHERE key = :key AND value = '1')")
+    fun flagFlow(key: String): kotlinx.coroutines.flow.Flow<Boolean>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: MetaEntity)
@@ -164,6 +183,9 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages")
     suspend fun count(): Long
 
+    @Query("SELECT COUNT(*) FROM messages WHERE created_at > :time OR (created_at = :time AND id > :id)")
+    suspend fun timelinePosition(time: String, id: String): Int
+
     @Query("SELECT remote_month FROM (SELECT remote_month FROM messages ORDER BY created_at DESC, id DESC LIMIT :limit) GROUP BY remote_month ORDER BY remote_month DESC")
     suspend fun monthsOfNewest(limit: Int): List<String>
 
@@ -173,17 +195,37 @@ interface MessageDao {
     @Query("SELECT id FROM messages WHERE remote_month <= :cutoffMonth ORDER BY id")
     suspend fun idsInMonthsUpTo(cutoffMonth: String): List<String>
 
+    @Query("INSERT OR IGNORE INTO favorites(message_id) SELECT id FROM messages WHERE id = :id")
+    suspend fun addFavorite(id: String)
+
+    @Query("DELETE FROM favorites WHERE message_id = :id")
+    suspend fun removeFavorite(id: String)
+
+    @Transaction
     @Query(
         """SELECT m.id AS id, m.remote_month AS remoteMonth, m.device_id AS deviceId,
            m.device_name AS deviceName, m.created_at AS createdAt, m.text AS text,
            m.direction AS direction, m.received_at AS receivedAt,
-           j.state AS jobState, j.attempts AS jobAttempts,
+           j.state AS jobState, j.attempts AS jobAttempts, j.next_attempt_at AS jobNextAttemptAt,
            j.bytes_done AS jobBytesDone, j.bytes_total AS jobBytesTotal,
-           j.error_code AS jobErrorCode
+           j.error_code AS jobErrorCode, j.error_message AS jobErrorMessage, fav.message_id IS NOT NULL AS favorite
            FROM messages m LEFT JOIN upload_jobs j ON j.message_id = m.id
+           LEFT JOIN favorites fav ON fav.message_id = m.id
+           WHERE (:query = '' OR instr(lower(m.text), lower(:query))
+             OR instr(lower(m.device_name), lower(:query))
+             OR EXISTS (SELECT 1 FROM files WHERE message_id = m.id AND instr(lower(name), lower(:query))))
+           AND (:filter = 'ALL'
+             OR (:filter = 'TEXT' AND length(trim(m.text)) > 0)
+             OR (:filter = 'FILES' AND EXISTS (SELECT 1 FROM files WHERE message_id = m.id))
+             OR (:filter = 'IMAGES' AND EXISTS (SELECT 1 FROM files WHERE message_id = m.id AND
+                (mime LIKE 'image/%' OR lower(name) GLOB '*.png' OR lower(name) GLOB '*.jpg' OR lower(name) GLOB '*.jpeg'
+                 OR lower(name) GLOB '*.gif' OR lower(name) GLOB '*.webp' OR lower(name) GLOB '*.bmp'
+                 OR lower(name) GLOB '*.heic' OR lower(name) GLOB '*.heif')))
+             OR (:filter = 'PENDING' AND j.message_id IS NOT NULL)
+             OR (:filter = 'FAVORITES' AND fav.message_id IS NOT NULL))
            ORDER BY m.created_at DESC, m.id DESC LIMIT :limit""",
     )
-    fun timelineFlow(limit: Int): kotlinx.coroutines.flow.Flow<List<TimelineRow>>
+    fun timelineFlow(limit: Int, filter: String = "ALL", query: String = ""): kotlinx.coroutines.flow.Flow<List<TimelineRow>>
 }
 
 @Dao
@@ -215,8 +257,11 @@ interface FileDao {
     @Query("UPDATE files SET state = :to WHERE state = 'uploading'")
     suspend fun setStateBulkAllUploading(to: String)
 
-    @Query("SELECT * FROM files")
-    fun allFiles(): kotlinx.coroutines.flow.Flow<List<FileEntity>>
+    @Query("UPDATE files SET state = 'remote' WHERE state = 'downloading'")
+    suspend fun recoverDownloads()
+
+    @Query("SELECT EXISTS(SELECT 1 FROM files WHERE state = 'downloading')")
+    suspend fun hasActiveDownloads(): Boolean
 
     @Query("SELECT source_path FROM files WHERE source_path IS NOT NULL")
     suspend fun referencedSourcePaths(): List<String>
@@ -274,8 +319,14 @@ interface JobDao {
     @Query("UPDATE upload_jobs SET bytes_done = :bytesDone, updated_at = :now WHERE message_id = :messageId")
     suspend fun setProgress(messageId: String, bytesDone: Long, now: String)
 
+    @Query("UPDATE upload_jobs SET bytes_done = :bytesDone WHERE message_id = :messageId AND state = 'uploading'")
+    fun setInFlightProgress(messageId: String, bytesDone: Long)
+
     @Query("DELETE FROM upload_jobs WHERE message_id = :messageId")
     suspend fun delete(messageId: String)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM upload_jobs WHERE state = 'failed')")
+    fun hasFailures(): kotlinx.coroutines.flow.Flow<Boolean>
 
     @Query("SELECT COUNT(*) FROM upload_jobs WHERE state = :state")
     suspend fun count(state: String): Long
@@ -363,10 +414,10 @@ interface SyncMonthDao {
 
 @Database(
     entities = [
-        MetaEntity::class, MessageEntity::class, FileEntity::class,
+        MetaEntity::class, MessageEntity::class, FileEntity::class, FavoriteEntity::class,
         UploadJobEntity::class, RejectedItemEntity::class, SyncMonthEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class MiniDropDatabase : RoomDatabase() {
@@ -378,8 +429,17 @@ abstract class MiniDropDatabase : RoomDatabase() {
     abstract fun syncMonthDao(): SyncMonthDao
 
     companion object {
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE IF NOT EXISTS favorites (
+                    message_id TEXT NOT NULL PRIMARY KEY,
+                    FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE)""")
+            }
+        }
+
         fun build(context: Context): MiniDropDatabase {
             val db = Room.databaseBuilder(context, MiniDropDatabase::class.java, "minidrop.db")
+                .addMigrations(MIGRATION_1_2)
                 .addCallback(object : androidx.room.RoomDatabase.Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         // 与设计文档 §4.1 一致的外键（Room 不生成 CHECK/外键时在此补齐）
@@ -397,6 +457,6 @@ abstract class MiniDropDatabase : RoomDatabase() {
 }
 
 fun nowUtcString(): String =
-    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
+    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.ROOT)
         .withZone(java.time.ZoneOffset.UTC)
         .format(java.time.Instant.now())

@@ -11,6 +11,7 @@ import com.minidrop.app.data.db.nowUtcString
 import com.minidrop.app.sync.*
 import com.minidrop.app.webdav.WebDavClient
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -87,6 +88,101 @@ class UploadReliabilityTest {
         StartupRecovery(context, db).localCleanup()
         assertNotNull(db.jobDao().getById(id))
         assertTrue(file.exists())
+    }
+
+    @Test fun deletingQueuedDraftIsOfflineAndNeverDeletesTheSource() = runBlocking {
+        val local = source()
+        val id = (send.enqueueFiles(listOf(StagedFile(local, "资料.txt")), "附件") as SendResult.Ok).messageId
+        val sync = SyncCoordinator(db, { error("unexpected WebDAV access") }) { 1024 }
+        val delete = DeleteService(db, { error("unexpected WebDAV access") }, { "test" }, sync)
+        assertEquals(DeleteService.Result.Ok, delete.delete(id, localOnly = true))
+        assertNull(db.messageDao().getById(id))
+        assertNull(db.jobDao().getById(id))
+        assertTrue(db.fileDao().getByMessage(id).isEmpty())
+        assertTrue(local.exists())
+    }
+
+    @Test fun localDeleteCannotTurnIntoRemoteDeleteDuringUpload() = runBlocking {
+        val id = (send.enqueueText("待发送") as SendResult.Ok).messageId
+        val sync = SyncCoordinator(db, { error("unexpected WebDAV access") }) { 1024 }
+        val delete = DeleteService(db, { error("unexpected WebDAV access") }, { "test" }, sync)
+        db.jobDao().claimNext(System.currentTimeMillis())
+        assertTrue(delete.delete(id, localOnly = true) is DeleteService.Result.Fail)
+        assertNotNull(db.jobDao().getById(id))
+        db.jobDao().delete(id)
+        assertTrue(delete.delete(id, localOnly = true) is DeleteService.Result.Fail)
+        assertNotNull(db.messageDao().getById(id))
+    }
+
+    @Test fun uploadReportsPartialProgressAndResetsItOnFailedPut() = runBlocking {
+        val file = source().apply { writeBytes(ByteArray(160 * 1024)) }
+        val sender = SendService(context, db, { 500000 }, { UUID.randomUUID().toString() }, { "Android" }, {})
+        val id = (sender.enqueueFiles(listOf(StagedFile(file, "文档.pdf")), null) as SendResult.Ok).messageId
+        val dav = WebDavClient("https://test.invalid/", "test", { "demo" })
+        var progress = 0L
+        val stub = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val code = if (request.method == "PUT") {
+                request.body!!.writeTo(Buffer())
+                progress = runBlocking { db.jobDao().getById(id)!!.bytesDone }
+                503
+            } else 201
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("test")
+                .body(byteArrayOf().toResponseBody()).build()
+        }.build()
+        WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.set(dav, stub)
+        UploadPump(db, { dav }, { 500000 }).drain()
+        assertTrue(progress in 1 until file.length())
+        val waiting = db.jobDao().getById(id)!!
+        assertEquals(JobStates.RETRY_WAIT, waiting.state)
+        assertEquals(0L, waiting.bytesDone)
+    }
+
+    @Test fun pendingFailureNamesTheAffectedAttachmentAndResumesWithRestoredFile() = runBlocking {
+        val first = source()
+        val second = source()
+        val id = (send.enqueueFiles(listOf(StagedFile(first, "说明.txt"), StagedFile(second, "清单.pdf")), null) as SendResult.Ok).messageId
+        val dav = WebDavClient("https://test.invalid/MiniDrop/", "test", { "test" })
+        val uploads = mutableListOf<String>()
+        val stub = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            if (request.method == "PUT") {
+                request.body!!.writeTo(Buffer())
+                uploads.add(request.url.encodedPath)
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(201).message("test")
+                .body(byteArrayOf().toResponseBody()).build()
+        }.build()
+        WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.set(dav, stub)
+        val pump = UploadPump(db, { dav }, { 1024 })
+        val moved = File(second.parentFile, "moved").also { sources.add(it) }
+        assertTrue(second.renameTo(moved))
+        pump.drain()
+        val failed = db.messageDao().timelineFlow(5, "PENDING").first().single()
+        assertEquals("SOURCE_MISSING", failed.jobErrorCode)
+        assertTrue(failed.jobErrorMessage!!.contains("清单.pdf"))
+        assertEquals(1, uploads.size)
+        assertTrue(moved.renameTo(second))
+        db.jobDao().retryFromTimeline(id, nowUtcString())
+        pump.drain()
+        assertNull(db.jobDao().getById(id))
+        assertEquals(3, uploads.distinct().size)
+        assertEquals(3, uploads.size)
+        assertTrue(uploads.last().endsWith(".json"))
+    }
+
+    @Test fun pendingFilterAndFailureBadgeReflectTheQueue() = runBlocking {
+        val id = (send.enqueueText("待发记录") as SendResult.Ok).messageId
+        val job = db.jobDao().getById(id)!!
+        assertEquals(id, db.messageDao().timelineFlow(5, "PENDING", "记录").first().single().id)
+        assertFalse(db.jobDao().hasFailures().first())
+        db.jobDao().insert(job.copy(state = JobStates.FAILED))
+        assertTrue(db.jobDao().hasFailures().first())
+        db.jobDao().retryFromTimeline(id, nowUtcString())
+        assertFalse(db.jobDao().hasFailures().first())
+        db.jobDao().delete(id)
+        assertTrue(db.messageDao().timelineFlow(5, "PENDING").first().isEmpty())
+        assertNotNull(db.messageDao().getById(id))
     }
 
     @Test fun firstMultiFileUploadPublishesChecksums() = runBlocking { checkPublishedChecksums(false) }

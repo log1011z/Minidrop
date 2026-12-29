@@ -26,17 +26,18 @@ class UploadPumpWorker(context: Context, params: WorkerParameters) : CoroutineWo
     override suspend fun doWork(): Result {
         val app = applicationContext as MiniDropApp
         app.awaitReady()
+        if (!app.settingsSnapshot.isConfigured) return Result.success()
         try {
             setForeground(foregroundInfo())
         } catch (_: Exception) {
             // 前台化失败（如通知权限）不阻塞上传
         }
 
-        val processed = app.pump.drain()
+        app.pump.drain()
 
-        // 是否存在未到期 retry_wait：有 → 按最早到期自我重排
-        val next = app.db.jobDao().nextRetryWaitAt(System.currentTimeMillis())
-        if (next != null && next > System.currentTimeMillis()) {
+        // 包括 drain 返回后刚好到期的任务，避免只能等下一次人工唤醒。
+        val next = app.db.jobDao().nextRetryWaitAt(0)
+        if (next != null) {
             val delayMs = (next - System.currentTimeMillis()).coerceIn(1000L, TimeUnit.HOURS.toMillis(1))
             enqueueDelayed(applicationContext, delayMs)
         }
@@ -46,11 +47,7 @@ class UploadPumpWorker(context: Context, params: WorkerParameters) : CoroutineWo
     private fun foregroundInfo(): androidx.work.ForegroundInfo {
         val context = applicationContext
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "上传", NotificationManager.IMPORTANCE_LOW),
-            )
-        }
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "上传", NotificationManager.IMPORTANCE_LOW))
         val notification: Notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("MiniDrop")

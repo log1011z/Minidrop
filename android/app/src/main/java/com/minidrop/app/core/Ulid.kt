@@ -102,18 +102,12 @@ object UlidClock {
         return monthFromMs(ms)
     }
 
-    fun monthFromMs(ms: Long): String {
-        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-        cal.timeInMillis = ms
-        return "%04d-%02d".format(cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH) + 1)
-    }
+    fun monthFromMs(ms: Long): String =
+        java.time.YearMonth.from(java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneOffset.UTC)).toString()
 
     fun currentUtcMonth(nowMs: Long = System.currentTimeMillis()): String = monthFromMs(nowMs)
 
-    fun previousMonth(month: String): String {
-        val (y, m) = month.split("-").map { it.toInt() }
-        return if (m == 1) "%04d-12".format(y - 1) else "%04d-%02d".format(y, m - 1)
-    }
+    fun previousMonth(month: String): String = java.time.YearMonth.parse(month).minusMonths(1).toString()
 
     fun compareMonths(a: String, b: String): Int = a.compareTo(b)
 
@@ -122,7 +116,7 @@ object UlidClock {
         return nowMs - ms >= RETENTION_DAYS * 24L * 3600 * 1000
     }
 
-    /** 90 天边界所在月份（该月及更早的 ULID 已到期）。 */
+    /** 90 天边界所在月份，月内记录需逐条判断到期时间。 */
     fun expiryMonth(nowMs: Long = System.currentTimeMillis()): String =
         monthFromMs(nowMs - RETENTION_DAYS * 24L * 3600 * 1000)
 }

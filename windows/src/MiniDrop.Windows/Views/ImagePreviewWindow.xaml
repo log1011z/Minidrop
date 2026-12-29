@@ -1,0 +1,46 @@
+<Window x:Class="MiniDrop.Windows.Views.ImagePreviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="960" Height="760" MinWidth="400" MinHeight="300" WindowStartupLocation="CenterOwner"
+        FontFamily="{StaticResource AppFont}" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+        Foreground="{DynamicResource TextFillColorPrimaryBrush}" UseLayoutRounding="True"
+        PreviewKeyDown="Preview_KeyDown">
+    <Grid Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+        <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+        <Grid x:Name="Viewport" ClipToBounds="True" SizeChanged="Viewport_SizeChanged"
+              Background="{DynamicResource ControlAltFillColorSecondaryBrush}" MouseWheel="Viewport_MouseWheel"
+              MouseLeftButtonDown="Viewport_Down" MouseMove="Viewport_Move" MouseLeftButtonUp="Viewport_Up">
+            <TextBlock x:Name="Status" Text="正在加载图片…" Style="{StaticResource Secondary}" HorizontalAlignment="Center" Margin="14" TextWrapping="Wrap" />
+            <Canvas IsHitTestVisible="False">
+                <Image x:Name="Picture" RenderOptions.BitmapScalingMode="HighQuality" Stretch="Fill" />
+            </Canvas>
+        </Grid>
+        <Grid x:Name="Navigation" Margin="12,0" VerticalAlignment="Center">
+            <Border Background="{DynamicResource LayerFillColorDefaultBrush}" CornerRadius="8" HorizontalAlignment="Left">
+                <Button x:Name="Previous" Style="{StaticResource IconButton}" Content="&#xE76B;" ToolTip="上一张 (←)"
+                        AutomationProperties.Name="上一张" Click="Previous_Click" />
+            </Border>
+            <Border Background="{DynamicResource LayerFillColorDefaultBrush}" CornerRadius="8" HorizontalAlignment="Right">
+                <Button x:Name="Next" Style="{StaticResource IconButton}" Content="&#xE76C;" ToolTip="下一张 (→)"
+                        AutomationProperties.Name="下一张" Click="Next_Click" />
+            </Border>
+        </Grid>
+        <Border Grid.Row="1" Padding="12,8" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                Background="{DynamicResource LayerFillColorAltBrush}">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Style="{StaticResource IconButton}" ToolTip="复制文件 (Ctrl+C)" Content="&#xE8C8;" Click="Copy_Click" />
+                    <Button Style="{StaticResource IconButton}" ToolTip="使用其他应用打开" Content="&#xE8A7;" Click="Open_Click" />
+                </StackPanel>
+                <StackPanel x:Name="ZoomControls" DockPanel.Dock="Left" Orientation="Horizontal" IsEnabled="False">
+                    <Button Style="{StaticResource IconButton}" ToolTip="缩小 (-)" Content="&#xE71F;" Click="ZoomOut_Click" />
+                    <Button x:Name="ZoomLabel" Style="{StaticResource QuietButton}" ToolTip="原始大小 (1)" Content="100%" MinWidth="64" Click="Original_Click" />
+                    <Button Style="{StaticResource IconButton}" ToolTip="放大 (+)" Content="&#xE8A3;" Click="ZoomIn_Click" />
+                    <Button Style="{StaticResource IconButton}" ToolTip="适应窗口 (0)" Content="&#xE9A6;" Click="Fit_Click" Margin="5,0,0,0" />
+                </StackPanel>
+                <TextBlock x:Name="Details" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis"
+                           HorizontalAlignment="Center" Margin="8,0" />
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

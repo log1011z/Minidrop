@@ -6,7 +6,7 @@ namespace MiniDrop.Windows.Infrastructure;
 
 /// <summary>
 /// 单实例（§9.3）：命名互斥体判定首实例；第二实例经命名管道（长度前缀 JSON）
-/// 把文件路径交给首实例后退出。管道消息总大小 1 MiB、最多 50 个文件、拒绝不存在路径。
+/// 将文件交给首实例，空列表仅唤起窗口。消息上限 1 MiB、最多 50 个文件。
 /// </summary>
 public sealed class SingleInstance : IDisposable
 {
@@ -79,7 +79,7 @@ public sealed class SingleInstance : IDisposable
                         continue;
                     var payload = await ReadExactAsync(server, len, timeout.Token).ConfigureAwait(false);
                     var msg = JsonSerializer.Deserialize<IpcMessage>(payload);
-                    if (msg?.Files is not { Count: > 0 } files || files.Count > MaxFiles)
+                    if (msg?.Files is not { } files || files.Count > MaxFiles || (files.Count == 0 && msg.Text != null))
                     {
                         await server.WriteAsync(new byte[] { 0 }, timeout.Token).ConfigureAwait(false);
                         continue;
@@ -131,6 +131,7 @@ public sealed class SingleInstance : IDisposable
 }
 
 /// <summary>发送到 MiniDrop 右键菜单（SendTo.lnk）创建与恢复。</summary>
+[System.Runtime.Versioning.SupportedOSPlatform("windows")]
 public static class SendToShortcut
 {
     private static string LinkPath() => Path.Combine(

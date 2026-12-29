@@ -59,11 +59,10 @@ public sealed class AppHarness : IDisposable
 
     public string MakeTempFile(string name, byte[] content)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "minidrop-src-" + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(_tempDir, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, name);
         File.WriteAllBytes(path, content);
-        var fi = new FileInfo(path);
         return path;
     }
 
@@ -77,7 +76,7 @@ public sealed class AppHarness : IDisposable
     public void SeedRemoteMessage(string month, string ulid, string? text = "seed", IReadOnlyList<MessageJson.DraftFile>? files = null, byte[]? rawOverride = null)
     {
         var draft = new MessageJson.Draft(ulid, TestEnv.DeviceId, "Desktop",
-            new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero), text, files);
+            DateTimeOffset.FromUnixTimeMilliseconds(Ulid.TryGetTimestampMs(ulid, out var ms) ? ms : 0), text, files);
         var json = rawOverride ?? MessageJson.Serialize(draft);
         Server.MkCol($"/MiniDrop/items/{month}/");
         Server.PutFile($"/MiniDrop/items/{month}/{ulid}.json", json);

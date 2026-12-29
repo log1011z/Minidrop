@@ -24,12 +24,16 @@ internal static class ReliabilityChecks
             var at = now.AddSeconds(-i);
             var id = Ulid.NewAt(at.ToUnixTimeMilliseconds());
             h.SeedRemoteMessage(UlidClock.MonthOf(id), id);
+            if (i == 25) h.Server.FailNext("GET", 503, 1, $"/MiniDrop/items/{UlidClock.MonthOf(id)}/{id}.json");
         }
         var vm = new MainViewModel(() => true);
         Wait(vm.RefreshAsync());
         Check(vm.Timeline.Count == 20 && vm.ShowLoadOlder, "First remote page must expose older history");
         Wait(vm.LoadOlderAsync());
-        Check(vm.Timeline.Count == 40, "Loading older remote history must immediately display the new records");
+        Check(vm.Timeline.Count == 39 && vm.SyncIssue?.Hint.Contains("1 条历史投递") == true,
+            "A partial page should offer to retry unreadable records");
+        Wait(vm.LoadOlderPageAsync(vm.SyncIssue!.RetryIds));
+        Check(vm.Timeline.Count == 40 && vm.SyncIssue is null, "Retry must fill the page and dismiss the issue");
         for (var i = 0; i < 4 && vm.ShowLoadOlder; i++) Wait(vm.LoadOlderAsync());
         Check(!vm.ShowLoadOlder, "Hide older history only after reaching the remote end");
         vm.ReloadFromDb();
@@ -69,6 +73,38 @@ internal static class ReliabilityChecks
         Check(localOnly.Timeline.Count == 262, "Older local records must load without a network request");
         Console.WriteLine("Reliability UI checks passed: remote/local history, remote end, rejected/successful/newer drafts.");
         CheckComposerAndOfflineSettings();
+        CheckPendingFilter();
+    }
+
+    private static void CheckPendingFilter()
+    {
+        using var h = new AppHarness();
+        Services.Configure(h.Db, () => h.Options, h.Send, h.Sync, h.Maintenance, h.Delete, h.Download, h.Pump, h.Transfers);
+        var vm = new MainViewModel(() => true) { Filter = TimelineFilter.Pending, InputText = "重发这条" };
+        Wait(vm.SendInputAsync());
+        var pending = vm.Timeline.Single();
+        Check(!vm.HasUploadFailures && pending.StatusText == "排队中", "Pending must include queued items");
+        h.Server.FailNext("PUT", 403, 1, "/MiniDrop/items/");
+        Wait(h.Pump.DrainAsync(CancellationToken.None));
+        vm.PollJobStates();
+        Check(vm.HasUploadFailures && pending.ShowRetry && pending.HasError, "An upload failure must show the retry affordance");
+        Wait(vm.RetryAsync(pending.Id));
+        Wait(h.Pump.DrainAsync(CancellationToken.None));
+        vm.PollJobStates();
+        Check(!vm.HasUploadFailures && !vm.Timeline.Any(), "Successful retry must clear the pending tab and failure indicator");
+        vm.ClearFilter();
+        Check(vm.Timeline.Single().Id == pending.Id, "Published item must remain on the main timeline");
+        h.Server.FailNext("PROPFIND", 401, 1);
+        Wait(vm.RefreshAsync());
+        Check(!vm.Busy && vm.SyncIssue is { NeedsSettings: true } auth && auth.Hint.Contains("应用密码") && vm.Timeline.Single().Id == pending.Id,
+            "A failed sign-in must preserve the timeline and tell the user to check credentials");
+        h.Server.FailNext("PROPFIND", 429, 1);
+        Wait(vm.RefreshAsync());
+        Check(!vm.Busy && vm.SyncIssue is { NeedsSettings: false } limit && limit.Hint.Contains("频繁"),
+            "Rate limiting must offer a retry instead of a credentials prompt");
+        Wait(vm.RefreshAsync());
+        Check(vm.SyncIssue is null, "Successful refresh should remove the previous failure");
+        Console.WriteLine("Pending filter passed queued, failed, retry and published states.");
     }
 
     private static void CheckComposerAndOfflineSettings()
@@ -82,9 +118,10 @@ internal static class ReliabilityChecks
         vm.InputText = new string('a', Limits.MaxTextBytes + 1);
         Wait(vm.SendInputAsync());
         Check(vm.Attachments.Count == 1 && vm.InputText.Length > 0 && !vm.SendBusy, "Rejected caption must preserve text and attachments");
+        Check(vm.TextTooLong && !vm.SendCommand.CanExecute(null), "Excess text should show the conversion option");
+        vm.InputText = "附件说明";
         vm.Busy = true; // A remote refresh is in progress; local enqueue must remain available.
         Check(vm.SendCommand.CanExecute(null), "Refreshing must not disable sending");
-        vm.InputText = "附件说明";
         Wait(vm.SendInputAsync());
         var message = h.Messages.TimelinePage(1, 0).Single();
         Check(message.Message.Text == "附件说明" && h.Files.GetByMessage(message.Message.Id).Single().SourcePath == source,
@@ -101,10 +138,26 @@ internal static class ReliabilityChecks
         AppSettings? saved = null;
         var settingsVm = new SettingsViewModel(() => settings, value => saved = value, () => "test-password");
         settingsVm.DownloadDir = h.Options.DownloadDir;
-        var save = settingsVm.SaveAsync("test-password", new Window());
+        settingsVm.RootUrl = settingsVm.RootUrl.TrimEnd('/');
+        settingsVm.Theme = "Dark";
+        settingsVm.SendWithCtrlEnter = true;
+        settingsVm.MaxFileMb = "0";
+        var invalid = settingsVm.SaveAsync("", new Window());
+        Wait(invalid);
+        Check(!invalid.Result.Ok && saved is null && settingsVm.ErrorPage == 1, "Invalid local settings must not save");
+        settingsVm.MaxFileMb = "256";
+        var save = settingsVm.SaveAsync("", new Window());
         Wait(save);
         Check(save.Result.Ok && saved?.DownloadDir == h.Options.DownloadDir && settingsVm.TestResult == "",
             "Changing only local settings must save without testing the offline connection");
+
+        Check(saved is { Theme: "Dark", SendWithCtrlEnter: true, MaxFileBytes: 268435456 } && settingsVm.CanMaintain,
+            "A missing trailing slash must not trigger dataset switching");
+        settingsVm.RootUrl = "https://127.0.0.1:2/MiniDrop/";
+        var changed = settingsVm.TestConnectionAsync("");
+        Wait(changed);
+        Check(changed.Result.Error == "请填写账号和应用密码" && !settingsVm.CanMaintain,
+            "Saved password must not follow a different server or port");
 
         var fileId = Guid.NewGuid().ToString();
         var incomingId = Ulid.New();
@@ -114,7 +167,35 @@ internal static class ReliabilityChecks
             [new MessageJson.DraftFile(fileId, "资料.txt", content.Length, "text/plain", null)]);
         Wait(h.Sync.RefreshAsync(CancellationToken.None));
         var actions = new List<(string Path, string Action)>();
-        var filesVm = new MainViewModel(() => true, (path, action) => actions.Add((path, action)));
+        var copied = new List<string[]>();
+        var filesVm = new MainViewModel(() => true, (path, action) => actions.Add((path, action)),
+            paths => copied.Add(paths.Cast<string>().ToArray()));
+        filesVm.AddAttachments([source]);
+        filesVm.InspectAttachmentCommand.Execute(filesVm.Attachments.Single());
+        Check(actions.Single() == (source, "reveal") && filesVm.Attachments.Count == 1,
+            "Examining a pending file should reveal its original without sending it");
+        actions.Clear();
+        var sent = filesVm.Timeline.Single(m => m.Id == message.Message.Id).Files.Single();
+        Check(sent.IsLocal && sent.LocalPath == source, "Outgoing files must expose their actual path for drag-out");
+        Wait(filesVm.RunFileActionAsync(sent, "open"));
+        Check(actions.Single() == (source, "open") && h.Server.CountRequests("GET /MiniDrop/files/") == 0,
+            "Local outgoing files should open directly without a download");
+        actions.Clear();
+        File.Move(source, source + ".moved");
+        filesVm.ReloadFromDb();
+        Check(sent.SourceUnavailable && sent.StateText == "原件已移走" && sent.ActionText == "查看原位置",
+            "An unsent, missing source should offer its original location instead of a download");
+        Wait(filesVm.RunFileActionAsync(sent, "open"));
+        Check(actions.Single() == (Path.GetDirectoryName(source), "open"), "Locate a missing attachment in its original folder");
+        actions.Clear();
+        File.WriteAllText(source, "替换内容");
+        Wait(filesVm.RunFileActionAsync(sent, "open"));
+        Check(sent.StateText == "原件已修改" && actions.Single() == (source, "reveal")
+            && h.Server.CountRequests("GET /MiniDrop/files/") == 0, "A changed pending attachment must not open or download");
+        File.Move(source + ".moved", source, overwrite: true);
+        filesVm.ReloadFromDb();
+        Check(sent.CanUseFile && sent.ActionText == "打开" && !sent.HasFailed, "Restored sources should be usable again");
+        actions.Clear();
         var fileVm = filesVm.Timeline.Single(m => m.Id == incomingId).Files.Single();
         Wait(filesVm.RunFileActionAsync(fileVm, "open"));
         Check(actions.Count == 1 && actions[0].Action == "open" && File.ReadAllBytes(actions[0].Path).SequenceEqual(content),
@@ -124,10 +205,28 @@ internal static class ReliabilityChecks
         Wait(filesVm.RunFileActionAsync(fileVm, "reveal"));
         Check(actions.Select(a => a.Action).SequenceEqual(new[] { "open", "copy", "reveal" })
             && h.Server.CountRequests("GET /MiniDrop/files/") == requests, "Cached quick actions must reuse the local file");
-        File.Delete(actions[0].Path);
+        var editedDownload = actions[0].Path;
+        File.AppendAllText(editedDownload, "本地补充");
+        filesVm.ReloadFromDb();
+        Check(fileVm.ActionText == "取回原件" && !fileVm.IsLocal, "Edits should be visible before redownloading");
+        Wait(filesVm.RunFileActionAsync(fileVm, "open"));
+        Check(actions[^1].Path != editedDownload && File.ReadAllBytes(actions[^1].Path).SequenceEqual(content)
+              && File.Exists(editedDownload) && filesVm.StatusText.Contains("保留本机修改"),
+            "Opening an edited download must fetch a separate copy");
+        File.Delete(actions[^1].Path);
+        actions.RemoveAt(actions.Count - 1);
         h.Server.FailNext("GET", 503, 1, $"/MiniDrop/files/{fileId}");
         Wait(filesVm.RunFileActionAsync(fileVm, "open"));
+        Check(!fileVm.IsLocal && fileVm.LocalPath is null, "A missing cache file must no longer be offered for dragging");
         Check(actions.Count == 3 && !fileVm.Busy, "A failed download must not open a file or leave the action locked");
+        h.Server.FailNext("GET", 401, 1, $"/MiniDrop/files/{fileId}");
+        Wait(filesVm.RunFileActionAsync(fileVm, "download"));
+        Check(filesVm.SyncIssue is { NeedsSettings: true } && fileVm.HasFailed, "Download auth failures must link to settings");
+        h.Server.FailNext("GET", 404, 1, $"/MiniDrop/files/{fileId}");
+        Wait(filesVm.RunFileActionAsync(fileVm, "download"));
+        Check(filesVm.SyncIssue?.ActionText == "刷新", "A missing remote attachment should offer a timeline refresh");
+        Wait(filesVm.RunFileActionAsync(fileVm, "download"));
+        Check(filesVm.SyncIssue is null && !fileVm.HasFailed && fileVm.IsLocal, "Retry must clear the download issue");
 
         var imageId = Guid.NewGuid().ToString();
         var imageMessageId = Ulid.New();
@@ -137,6 +236,11 @@ internal static class ReliabilityChecks
             new byte[] { 0, 100, 200, 255 }, 4)));
         encoder.Save(pngStream);
         var png = pngStream.ToArray();
+        var localImage = h.MakeTempFile("预览.png", png);
+        filesVm.AddAttachments([localImage]);
+        filesVm.InspectAttachmentCommand.Execute(filesVm.Attachments.Last());
+        Check(actions.Last() == (localImage, "open"), "Inspecting a draft image must preview it before sending");
+        actions.RemoveAt(actions.Count - 1);
         h.Server.PutFile($"/MiniDrop/files/{imageId}", png);
         h.SeedRemoteMessage(UlidClock.MonthOf(imageMessageId), imageMessageId, "图片",
             [new MessageJson.DraftFile(imageId, "photo.png", png.Length, "image/png", null)]);
@@ -153,10 +257,64 @@ internal static class ReliabilityChecks
         Wait(filesVm.RunFileActionAsync(imageVm, "open"));
         Check(actions.Count == 4 && actions[^1].Action == "open" && h.Server.CountRequests("GET /MiniDrop/files/") == imageGets,
             "A second click must open the cached image without downloading again");
-        Console.WriteLine("Workflow checks passed, including download image -> inline thumbnail -> click to open.");
+        var batchId = Ulid.New();
+        var first = Guid.NewGuid().ToString();
+        var second = Guid.NewGuid().ToString();
+        h.Server.PutFile($"/MiniDrop/files/{first}", content);
+        h.Server.PutFile($"/MiniDrop/files/{second}", content);
+        h.SeedRemoteMessage(UlidClock.MonthOf(batchId), batchId, "批量下载", [
+            new MessageJson.DraftFile(first, "一.txt", content.Length, "text/plain", null),
+            new MessageJson.DraftFile(second, "二.txt", content.Length, "text/plain", null)]);
+        Wait(h.Sync.RefreshAsync(CancellationToken.None));
+        filesVm.ReloadFromDb();
+        var batch = filesVm.Timeline.Single(m => m.Id == batchId);
+        h.Server.FailNext("GET", 503, 1, $"/MiniDrop/files/{first}");
+        Wait(filesVm.DownloadAllAsync(batch, copy: true));
+        Check(batch.Files.Count(f => f.IsLocal) == 1 && !batch.BatchActive && filesVm.StatusText.Contains("1/2") && copied.Count == 0,
+            "An incomplete batch must not replace the clipboard");
+        Wait(filesVm.DownloadAllAsync(batch, copy: true));
+        Check(copied.Single().SequenceEqual(batch.Files.Select(file => file.LocalPath)) && filesVm.StatusText.Contains("已复制 2 个文件"),
+            "The clipboard must receive all files in attachment order");
+        var exportedPath = Path.Combine(h.Options.DownloadDir, "单独保留.txt");
+        Wait(filesVm.SaveCopyAsync(batch.Files[1], name => name == "二.txt" ? exportedPath : null));
+        Check(File.ReadAllBytes(exportedPath).SequenceEqual(content) && exportedPath != h.Files.Get(second)!.CachePath &&
+              filesVm.StatusText.Contains("已保存副本"), "Save As must use an independent destination and reuse downloaded bytes");
+        Wait(filesVm.SaveCopyAsync(batch.Files[1], _ => null));
+        Check(filesVm.StatusText.Contains("已取消"), "Cancelling the save picker must not start another action");
+        Wait(filesVm.DownloadAllAsync(batch));
+        Check(batch.Files.All(f => f.IsLocal) && !batch.BatchActive && actions.Count == 4
+            && h.Server.CountRequests($"GET /MiniDrop/files/{second}") == 1,
+            "Retrying a batch should reuse local attachments and never launch an app");
+        foreach (var file in batch.Files) File.Delete(file.LocalPath!);
+        h.Server.ResponseDelay = TimeSpan.FromSeconds(1);
+        var downloading = filesVm.DownloadAllAsync(batch, copy: true);
+        Check(batch.BatchActive && batch.BatchActionLabel == "取消批量下载", "Batch action must change while active");
+        Wait(filesVm.DownloadAllAsync(batch));
+        Wait(downloading);
+        Check(!batch.BatchActive && !batch.Files.Any(f => f.Busy) && filesVm.StatusText.Contains("已取消") && copied.Count == 1
+            && h.Server.CountRequests($"GET /MiniDrop/files/{second}") == 1,
+            "Cancelling a batch must stop the current download and skip remaining files");
+        h.Server.ResponseDelay = TimeSpan.Zero;
+        h.Sync.DeleteLocalMessage(batchId);
+        Check(File.ReadAllBytes(exportedPath).SequenceEqual(content), "Removing a message must not remove an exported copy");
+        Wait(h.Pump.DrainAsync(CancellationToken.None));
+        filesVm.PollJobStates();
+        Check(h.Files.Get(sent.FileId)?.State == FileStates.Uploaded && sent.GetLocalPath() == source,
+            "An unchanged original must remain available after publishing");
+        File.WriteAllBytes(source, [7, 8, 9]);
+        File.SetLastWriteTimeUtc(source, DateTime.UtcNow.AddMinutes(-1));
+        Check(sent.GetLocalPath() is null, "Drag and gallery must not pick up an edited original");
+        Wait(filesVm.RunFileActionAsync(sent, "open"));
+        Wait(filesVm.RunFileActionAsync(sent, "copy"));
+        Check(sent.LocalPath is { } restored && restored != source && File.ReadAllBytes(restored).SequenceEqual(new byte[] { 1, 2, 3 })
+            && actions[^2] == (restored, "open") && actions[^1] == (restored, "copy")
+            && File.ReadAllBytes(source).SequenceEqual(new byte[] { 7, 8, 9 })
+            && h.Server.CountRequests($"GET /MiniDrop/files/{sent.FileId}") == 1,
+            "Opening a modified original should fetch the sent version once and leave the edits untouched");
+        Console.WriteLine("Workflow checks passed, including thumbnail, open, batch retry, cancellation and sent file versions.");
     }
 
-    private static void Wait(Task task)
+    internal static void Wait(Task task)
     {
         if (!task.IsCompleted)
         {

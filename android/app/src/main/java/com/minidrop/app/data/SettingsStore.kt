@@ -18,6 +18,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 private val Context.dataStore by preferencesDataStore(name = "minidrop_settings")
 
+enum class AppTheme(val label: String) { SYSTEM("跟随系统"), LIGHT("浅色"), DARK("深色") }
+
 /** 配置（§11.1）。应用密码不在此处，见 SecretStore。 */
 data class MiniDropSettings(
     val rootUrl: String,
@@ -27,6 +29,7 @@ data class MiniDropSettings(
     val maxFileBytes: Long,
     val notifyOnSend: Boolean,
     val downloadTreeUri: String? = null, // SAF 目录；null = 应用私有目录
+    val theme: AppTheme = AppTheme.SYSTEM,
 ) {
     val isConfigured: Boolean get() = account.isNotBlank()
 }
@@ -42,6 +45,7 @@ class SettingsStore(private val context: Context) {
         val NOTIFY_ON_SEND = stringPreferencesKey("notify_on_send")
         val SECRET_BLOB = stringPreferencesKey("webdav_password_blob")
         val DOWNLOAD_TREE = stringPreferencesKey("download_tree_uri")
+        val THEME = stringPreferencesKey("theme")
     }
 
     companion object {
@@ -57,6 +61,7 @@ class SettingsStore(private val context: Context) {
             maxFileBytes = p[Keys.MAX_FILE_BYTES] ?: 500L * 1024 * 1024,
             notifyOnSend = p[Keys.NOTIFY_ON_SEND] != "false",
             downloadTreeUri = p[Keys.DOWNLOAD_TREE],
+            theme = AppTheme.entries.firstOrNull { it.name == p[Keys.THEME] } ?: AppTheme.SYSTEM,
         )
     }
 
@@ -76,43 +81,26 @@ class SettingsStore(private val context: Context) {
         deviceName: String,
         maxFileBytes: Long,
         notifyOnSend: Boolean,
+        downloadTreeUri: String? = null,
+        newPassword: String? = null,
+        theme: AppTheme = AppTheme.SYSTEM,
     ) {
         context.dataStore.edit { p ->
+            if (newPassword != null) {
+                val (iv, ct) = SecretStore.encrypt(newPassword.toByteArray(Charsets.UTF_8))
+                p[Keys.SECRET_BLOB] = Base64.encodeToString(iv + ct, Base64.NO_WRAP)
+            }
             p[Keys.ROOT_URL] = rootUrl
             p[Keys.ACCOUNT] = account
             p[Keys.DEVICE_NAME] = deviceName
             p[Keys.MAX_FILE_BYTES] = maxFileBytes
             p[Keys.NOTIFY_ON_SEND] = if (notifyOnSend) "true" else "false"
-        }
-    }
-
-    /** 切换数据集（§11.3）：清空本地索引与游标（不删原始文件）。 */
-    suspend fun clearForDatasetSwitch() {
-        context.dataStore.edit { p ->
-            p.remove(Keys.ROOT_URL)
-            p.remove(Keys.ACCOUNT)
-        }
-    }
-
-    /** 下载目录（SAF tree uri）；null = 应用私有目录。 */
-    suspend fun saveDownloadTree(uri: String?) {
-        context.dataStore.edit { p ->
-            if (uri == null) p.remove(Keys.DOWNLOAD_TREE) else p[Keys.DOWNLOAD_TREE] = uri
+            p[Keys.THEME] = theme.name
+            if (downloadTreeUri == null) p.remove(Keys.DOWNLOAD_TREE) else p[Keys.DOWNLOAD_TREE] = downloadTreeUri
         }
     }
 
     // ---------- 应用密码（Keystore AES-256-GCM，§10.1） ----------
-
-    suspend fun savePassword(password: String) {
-        if (password.isEmpty()) {
-            context.dataStore.edit { it.remove(Keys.SECRET_BLOB) }
-            return
-        }
-        val (iv, ct) = SecretStore.encrypt(password.toByteArray(Charsets.UTF_8))
-        context.dataStore.edit {
-            it[Keys.SECRET_BLOB] = Base64.encodeToString(iv + ct, Base64.NO_WRAP)
-        }
-    }
 
     suspend fun loadPassword(): String? {
         val blob = context.dataStore.data.first()[Keys.SECRET_BLOB] ?: return null

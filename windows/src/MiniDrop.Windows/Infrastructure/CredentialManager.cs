@@ -11,9 +11,11 @@ public static class CredentialManager
 
     public static void Save(string password)
     {
-        Delete();
         if (password.Length == 0)
+        {
+            Delete();
             return;
+        }
         var blob = Encoding.Unicode.GetBytes(password);
         var cred = new CREDENTIAL
         {

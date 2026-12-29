@@ -1,5 +1,7 @@
 package com.minidrop.app
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+
 import android.app.Application
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
@@ -12,6 +14,7 @@ import android.net.Uri
 import org.robolectric.Shadows.shadowOf
 import java.io.File
 import com.minidrop.app.ui.TimelineViewModel
+import com.minidrop.app.ui.textTooLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -66,43 +69,75 @@ class DraftRetentionTest {
 
     private suspend fun awaitIdle() = withTimeout(5000) { state<Boolean>("sending").first { !it } }
 
+    @Test fun longTextConvertsToAnUnsentUtf8Attachment() = runBlocking {
+        val limit = "中".repeat(Limits.MAX_TEXT_BYTES / 3) + "a"
+        assertFalse(textTooLong(limit))
+        val text = "$limit\n第二行😀\r\n"
+        assertTrue(textTooLong(text))
+        vm.input.setTextAndPlaceCursorAtEnd(text)
+        vm.attachText()
+        awaitIdle()
+        val file = state<List<StagedFile>>("attachments").value.single()
+        assertTrue(file.displayName.endsWith(".txt"))
+        assertArrayEquals(text.toByteArray(), file.file.readBytes())
+        assertEquals("", vm.input.text.toString())
+        assertEquals(0L, db.messageDao().count())
+        vm.removeAttachment(file)
+        assertFalse(file.file.exists())
+    }
+
+    @Test fun sharedLongTextAndOriginalFileEnterTheSameQueueItem() = runBlocking {
+        val send = SendService(app, db, { 1024L * 1024 }, { UUID.randomUUID().toString() }, { "Android" }, {})
+        val text = "文字和图片\r\n".repeat(9000)
+        assertTrue(textTooLong(text))
+        val file = File(app.cacheDir, "original.jpg").apply { writeBytes(byteArrayOf(1, 2)) }
+        val result = send.enqueueTextFile(text, listOf(StagedFile(file, file.name))) as com.minidrop.app.sync.SendResult.Ok
+        val files = db.fileDao().getByMessage(result.messageId).sortedBy { it.idx }
+        assertEquals(1L, db.messageDao().count())
+        assertNull(db.messageDao().getById(result.messageId)!!.text)
+        assertEquals(2, files.size)
+        assertTrue(files.first().name.endsWith(".txt"))
+        assertEquals(text, File(files.first().sourcePath!!).readText())
+        assertEquals(file.absolutePath, files.last().sourcePath)
+    }
+
     @Test fun invalidTextPreservesDraft() = runBlocking {
         val text = "a".repeat(Limits.MAX_TEXT_BYTES + 1)
-        vm.onInputChange(text)
+        vm.input.setTextAndPlaceCursorAtEnd(text)
         vm.sendInput()
         awaitIdle()
-        assertEquals(text, state<String>("input").value)
+        assertEquals(text, vm.input.text.toString())
         assertEquals(0L, db.messageDao().count())
     }
 
     @Test fun successfulSendClearsOnlySubmittedDraft() = runBlocking {
         ready.complete(Unit)
-        vm.onInputChange("submitted")
+        vm.input.setTextAndPlaceCursorAtEnd("submitted")
         vm.sendInput()
         awaitIdle()
-        assertEquals("", state<String>("input").value)
+        assertEquals("", vm.input.text.toString())
         assertEquals("submitted", db.messageDao().timelinePage(1, 0).single().text)
     }
 
     @Test fun editingWhileSendWaitsPreservesNewDraftAndPreventsDuplicateSend() = runBlocking {
-        vm.onInputChange("first draft")
+        vm.input.setTextAndPlaceCursorAtEnd("first draft")
         vm.sendInput()
-        assertEquals("first draft", state<String>("input").value)
-        vm.onInputChange("next draft")
+        assertEquals("first draft", vm.input.text.toString())
+        vm.input.setTextAndPlaceCursorAtEnd("next draft")
         vm.sendInput()
         ready.complete(Unit)
         awaitIdle()
-        assertEquals("next draft", state<String>("input").value)
+        assertEquals("next draft", vm.input.text.toString())
         assertEquals(1L, db.messageDao().count())
         assertEquals("first draft", db.messageDao().timelinePage(1, 0).single().text)
     }
 
     @Test fun initializationFailureKeepsDraftAndAllowsRetry() = runBlocking {
-        vm.onInputChange("keep me")
+        vm.input.setTextAndPlaceCursorAtEnd("keep me")
         vm.sendInput()
         ready.completeExceptionally(IllegalStateException("test failure"))
         awaitIdle()
-        assertEquals("keep me", state<String>("input").value)
+        assertEquals("keep me", vm.input.text.toString())
         assertEquals("发送失败，请重试", state<String>("status").value)
         assertEquals(0L, db.messageDao().count())
     }
@@ -138,9 +173,8 @@ class DraftRetentionTest {
             .set(app, com.minidrop.app.sync.DownloadService(app, db, { client }))
         suspend fun waitFileAction() {
             withTimeout(5000) {
-                @Suppress("UNCHECKED_CAST")
                 val active = TimelineViewModel::class.java.getDeclaredField("activeFileActions")
-                    .apply { isAccessible = true }.get(vm) as MutableSet<String>
+                    .apply { isAccessible = true }.get(vm) as Map<*, *>
                 while (active.isNotEmpty()) delay(10)
             }
         }
@@ -152,7 +186,7 @@ class DraftRetentionTest {
         assertNotNull(com.minidrop.app.ui.PreviewImages.load(app, downloaded.cachePath!!, 512))
         vm.openFile(row.fileId)
         waitFileAction()
-        assertEquals(downloaded.cachePath, vm.imagePreview.value?.path)
+        assertEquals(downloaded.cachePath, vm.imagePreview.value?.selected?.path)
         assertEquals(1, requests)
     }
 
@@ -160,7 +194,7 @@ class DraftRetentionTest {
         ready.complete(Unit)
         val attachment = pickAttachment()
         assertEquals(0L, db.messageDao().count())
-        vm.onInputChange("文件说明")
+        vm.input.setTextAndPlaceCursorAtEnd("文件说明")
         vm.sendInput()
         awaitIdle()
         val message = db.messageDao().timelinePage(1, 0).single()
@@ -184,7 +218,7 @@ class DraftRetentionTest {
     @Test fun failedCaptionKeepsAttachmentsAndRemovingOneDoesNotSend() = runBlocking {
         ready.complete(Unit)
         val attachment = pickAttachment()
-        vm.onInputChange("a".repeat(Limits.MAX_TEXT_BYTES + 1))
+        vm.input.setTextAndPlaceCursorAtEnd("a".repeat(Limits.MAX_TEXT_BYTES + 1))
         vm.sendInput()
         awaitIdle()
         assertEquals(listOf(attachment), state<List<StagedFile>>("attachments").value)
@@ -197,7 +231,7 @@ class DraftRetentionTest {
 
     @Test fun timelineRetryQueuesFailedJobsWithoutInterruptingActiveUpload() = runBlocking {
         ready.complete(Unit)
-        vm.onInputChange("retry")
+        vm.input.setTextAndPlaceCursorAtEnd("retry")
         vm.sendInput()
         awaitIdle()
         val id = db.messageDao().timelinePage(1, 0).single().id

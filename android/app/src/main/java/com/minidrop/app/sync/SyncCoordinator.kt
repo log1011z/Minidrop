@@ -33,13 +33,17 @@ data class RemoteRef(val id: String, val signature: String)
 
 data class MonthScan(val items: List<RemoteRef>, val tombstones: List<RemoteRef>)
 
-data class RefreshOutcome(val added: Int, val failed: Int, val scanError: Boolean) {
+data class RefreshOutcome(val added: Int, val failed: Int, val scanErrorCode: String?) {
+    val scanError get() = scanErrorCode != null
     val success get() = !scanError && failed == 0
 }
 
-data class LoadOlderOutcome(val added: Int, val failed: Int, val noMore: Boolean, val scanError: Boolean)
+data class LoadOlderOutcome(val added: Int, val retryIds: Set<String>, val noMore: Boolean, val scanErrorCode: String?) {
+    val failed get() = retryIds.size
+    val scanError get() = scanErrorCode != null
+}
 
-data class MaintainOutcome(val processed: Int, val scanError: Boolean)
+data class MaintainOutcome(val processed: Int, val scanError: Boolean, val failed: Int)
 
 class SyncException(val errorCode: String) : Exception("sync failed: $errorCode")
 
@@ -59,6 +63,7 @@ class SyncCoordinator(
         const val CONVERGE_BATCH = 20
         const val K_CURSOR_MONTH = "history_cursor_month"
         const val K_CURSOR_BEFORE_ID = "history_cursor_before_id"
+        const val K_GAP_BEFORE_ID = "history_gap_before_id"
         const val K_INITIALIZED = "history_initialized"
         const val K_LAST_REFRESH = "last_manual_refresh_at"
         const val K_LAST_MAINTENANCE = "last_remote_maintenance_at"
@@ -89,22 +94,22 @@ class SyncCoordinator(
         }
 
         val selected = ArrayList<RemoteRef>()
-        var scanError = false
+        var scanErrorCode: String? = null
         var month = UlidClock.currentUtcMonth()
 
         var back = 0
         while (back < MAX_MONTHS_BACK && selected.size < WINDOW_SIZE) {
             val scan = try {
                 scanMonth(month)
-            } catch (_: SyncException) {
-                scanError = true
+            } catch (e: SyncException) {
+                scanErrorCode = e.errorCode
                 break
             }
 
             processTombstones(month, scan, CONVERGE_BATCH)
 
             val tombIds = scan.tombstones.map { it.id }.toHashSet()
-            val visible = scan.items.filter { it.id !in tombIds }.sortedByDescending { it.id }
+            val visible = scan.items.filter { it.id !in tombIds && !UlidClock.isExpired(it.id) }.sortedByDescending { it.id }
 
             if (back == 0 && initialized && visible.size >= WINDOW_SIZE) {
                 selected.addAll(visible.take(WINDOW_SIZE))
@@ -123,66 +128,77 @@ class SyncCoordinator(
             back++
         }
 
-        val (added, failed) = fetchSelected(selected)
+        // 新窗口和已接收的历史没有交集时，加载更早需先补两者之间的记录。
+        if (initialized && selected.size == WINDOW_SIZE && messageDao.getById(selected.last().id)?.direction != "in") {
+            metaSet(K_GAP_BEFORE_ID, selected.last().id)
+        }
+        val (added, failedIds) = fetchSelected(selected)
 
         // 游标：首次初始化指向已检查窗口边界；刷新发现更新消息时不移动旧游标
-        if (!initialized) {
+        if (!initialized && scanErrorCode == null) {
             if (selected.isNotEmpty()) {
                 val oldest = selected.last().id
                 metaSet(K_CURSOR_MONTH, UlidClock.monthOf(oldest))
-                metaSet(K_CURSOR_BEFORE_ID, selected.minOf { it.id })
-            } else if (!scanError) {
+                metaSet(K_CURSOR_BEFORE_ID, oldest)
+            } else {
                 metaSet(K_CURSOR_MONTH, UlidClock.currentUtcMonth())
             }
             metaSet(K_INITIALIZED, "1")
         }
-        if (!scanError) metaSet(K_LAST_REFRESH, now)
+        if (scanErrorCode == null) metaSet(K_LAST_REFRESH, now)
 
-        RefreshOutcome(added, failed, scanError)
+        RefreshOutcome(added, failedIds.size, scanErrorCode)
     }
 
     // ---------- 加载更早：每批 20 条 ----------
 
-    suspend fun loadOlder(): LoadOlderOutcome = mutex.withLock {
+    suspend fun loadOlder(retryIds: Set<String>? = null): LoadOlderOutcome = mutex.withLock {
         if (metaDao.get(K_INITIALIZED) != "1") {
-            return LoadOlderOutcome(0, 0, noMore = true, scanError = false)
+            return LoadOlderOutcome(0, emptySet(), noMore = true, scanErrorCode = null)
         }
-        var month = metaDao.get(K_CURSOR_MONTH) ?: UlidClock.currentUtcMonth()
-        var before: String? = metaDao.get(K_CURSOR_BEFORE_ID)
+        val retryMonths = retryIds?.map { UlidClock.monthOf(it) }?.distinct()?.sortedDescending()
+        val gap = metaDao.get(K_GAP_BEFORE_ID)?.takeIf { it.isNotEmpty() }
+        var month = gap?.let { UlidClock.monthOf(it) } ?: metaDao.get(K_CURSOR_MONTH) ?: UlidClock.currentUtcMonth()
+        var before = gap ?: metaDao.get(K_CURSOR_BEFORE_ID)?.takeIf { it.isNotEmpty() }
         val cutoffMonth = UlidClock.expiryMonth()
 
         val selected = ArrayList<RemoteRef>()
-        var scanError = false
+        var scanErrorCode: String? = null
         var noMore = false
         var emptyMonths = 0
 
         var back = 0
         while (back < MAX_MONTHS_BACK && selected.size < WINDOW_SIZE) {
+            if (retryMonths != null) month = retryMonths.getOrNull(back) ?: break
+            back++
             if (UlidClock.compareMonths(month, cutoffMonth) < 0) {
                 noMore = true
                 break
             }
             val scan = try {
                 scanMonth(month)
-            } catch (_: SyncException) {
-                scanError = true
+            } catch (e: SyncException) {
+                if (retryIds != null) return LoadOlderOutcome(0, retryIds, false, e.errorCode)
+                scanErrorCode = e.errorCode
                 break
             }
 
             processTombstones(month, scan, CONVERGE_BATCH)
 
             val tombIds = scan.tombstones.map { it.id }.toHashSet()
+            val local = messageDao.idsByMonth(month).toHashSet()
             val candidates = scan.items
-                .filter { it.id !in tombIds }
-                .filter { before == null || it.id < before }
+                .filter { it.id !in local && it.id !in tombIds && !UlidClock.isExpired(it.id) }
+                .filter { retryIds?.contains(it.id) ?: (before == null || it.id < before) }
                 .sortedByDescending { it.id }
 
             val taken = candidates.take(WINDOW_SIZE - selected.size)
             selected.addAll(taken)
 
+            if (retryIds != null) continue
             if (taken.size < candidates.size || (taken.isNotEmpty() && selected.size >= WINDOW_SIZE)) {
                 // 该月未耗尽：游标停在已选边界
-                before = selected.minOf { it.id }
+                before = selected.last().id
             } else {
                 // 该月耗尽：前移；统计连续空月
                 if (candidates.isEmpty() && scan.items.size == scan.tombstones.size) emptyMonths++ else emptyMonths = 0
@@ -193,17 +209,17 @@ class SyncCoordinator(
                     break
                 }
             }
-            back++
         }
 
-        if (selected.isNotEmpty()) before = selected.minOf { it.id }
+        // 正常翻页始终前移游标。手动重试只补缺失项，不改变下一页的位置。
+        if (retryIds == null) {
+            metaSet(K_CURSOR_MONTH, month)
+            metaSet(K_CURSOR_BEFORE_ID, before.orEmpty())
+            if (gap != null) metaSet(K_GAP_BEFORE_ID, "")
+        }
 
-        // 无论 GET 成败都前移扫描边界；这里持久化新游标
-        metaSet(K_CURSOR_MONTH, month)
-        if (before != null) metaSet(K_CURSOR_BEFORE_ID, before)
-
-        val (added, failed) = fetchSelected(selected)
-        LoadOlderOutcome(added, failed, noMore && added == 0, scanError)
+        val (added, failedIds) = fetchSelected(selected)
+        LoadOlderOutcome(added, failedIds, noMore && added == 0 && retryIds == null, scanErrorCode)
     }
 
     // ---------- 原语 ----------
@@ -241,6 +257,7 @@ class SyncCoordinator(
     /** 墓碑处理：本地删除 + 远端 R∩T 收敛（最多 limit 条）（§6.2 步骤 5/6）。 */
     suspend fun processTombstones(month: String, scan: MonthScan, limit: Int) {
         val tombIds = scan.tombstones.map { it.id }.toHashSet()
+        if (tombIds.isEmpty()) return
         for (localId in messageDao.idsByMonth(month)) {
             if (localId in tombIds) deleteLocal(localId)
         }
@@ -282,9 +299,9 @@ class SyncCoordinator(
     }
 
     /** 对选中项 GET 缺失 JSON：跳过本地已有与 quarantine；结果入库。 */
-    private suspend fun fetchSelected(selected: List<RemoteRef>): Pair<Int, Int> {
+    private suspend fun fetchSelected(selected: List<RemoteRef>): Pair<Int, Set<String>> {
         var added = 0
-        var failed = 0
+        val failedIds = mutableSetOf<String>()
         val client = dav()
         val maxFile = maxFileBytes()
         for (sel in selected) {
@@ -296,7 +313,7 @@ class SyncCoordinator(
 
             val (res, content) = client.getBytes(path, Limits.MAX_JSON_BYTES)
             if (!res.ok) {
-                failed++
+                failedIds += sel.id
                 continue
             }
             if (content == null) {
@@ -315,7 +332,7 @@ class SyncCoordinator(
             rejectedDao.remove(path)
             added++
         }
-        return added to failed
+        return added to failedIds
     }
 
     /** 接收入库：messages + files 单事务。 */

@@ -24,6 +24,7 @@ public sealed class FakeWebDavServer : IDisposable
     public string RootUrl { get; }
     public List<string> RequestLog { get; } = [];
     public int? ForcePageSize { get; set; }
+    public Func<Uri, string> PageLink { get; set; } = uri => uri.AbsoluteUri;
     public TimeSpan ResponseDelay { get; set; }
 
     public FakeWebDavServer()
@@ -72,6 +73,8 @@ public sealed class FakeWebDavServer : IDisposable
                 _store[key] = new Entry(null, true, Guid.NewGuid().ToString("D"), DateTimeOffset.UtcNow);
         }
     }
+
+    public long? RetryAfterSeconds { get; set; }
 
     public void FailNext(string method, int status, int times, string pathPrefix = "")
     {
@@ -152,7 +155,7 @@ public sealed class FakeWebDavServer : IDisposable
             {
                 if (injected is int s)
                 {
-                    await RespondAsync(stream, s, "", retryAfter: s == 429 ? 1 : null).ConfigureAwait(false);
+                    await RespondAsync(stream, s, "", retryAfter: RetryAfterSeconds ?? (s == 429 ? 1 : null)).ConfigureAwait(false);
                 }
                 else
                 {
@@ -332,7 +335,7 @@ public sealed class FakeWebDavServer : IDisposable
                 var relative = dirKey.StartsWith("/MiniDrop/", StringComparison.Ordinal)
                     ? dirKey["/MiniDrop/".Length..]
                     : dirKey.TrimStart('/');
-                var next = $"{RootUrl}{relative}?page={page + 1}";
+                var next = System.Security.SecurityElement.Escape(PageLink(new Uri($"{RootUrl}{relative}?page={page + 1}")));
                 sb.Append("<D:responsedescription><a href=\"").Append(next).Append("\">next</a></D:responsedescription>");
             }
             sb.Append("</D:multistatus>");

@@ -26,6 +26,8 @@ public sealed class WebDavClient : IDisposable
         </D:propfind>
         """;
 
+    // 不同操作复用 TCP 连接，每个请求单独填入当前账号的凭据。
+    private static readonly HttpClientHandler Transport = new() { UseProxy = false, UseCookies = false };
     private readonly WebDavOptions _options;
     private readonly HttpClient _http;
     private readonly HttpClient _uploadHttp;
@@ -37,14 +39,8 @@ public sealed class WebDavClient : IDisposable
     {
         _options = options;
         Gate = gate ?? new RequestGate();
-        var handler = new HttpClientHandler
-        {
-            AllowAutoRedirect = true,
-            // WebDAV 只连坚果云（国内直连必通），绕过系统代理，避免 VPN/代理接管导致连接失败
-            UseProxy = false,
-        };
-        _http = new HttpClient(handler, disposeHandler: false) { Timeout = options.Timeout };
-        _uploadHttp = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        _http = new HttpClient(Transport, disposeHandler: false) { Timeout = options.Timeout };
+        _uploadHttp = new HttpClient(Transport, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(options.UserAgent);
         _uploadHttp.DefaultRequestHeaders.UserAgent.ParseAdd(options.UserAgent);
     }
@@ -208,6 +204,7 @@ public sealed class WebDavClient : IDisposable
             await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             var chunk = new byte[64 * 1024];
             long total = 0;
+            var lastPercent = -1;
             int n;
             while ((n = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0)
             {
@@ -215,7 +212,9 @@ public sealed class WebDavClient : IDisposable
                     return new DavResult(DavStatus.ProtocolError, (int)resp.StatusCode, Detail: "response exceeds size limit");
                 await destination.WriteAsync(chunk.AsMemory(0, n), ct).ConfigureAwait(false);
                 total += n;
-                progress?.Report(total);
+                var percent = (int)(100d * total / Math.Max(1, maxBytes));
+                if (percent != lastPercent) progress?.Report(total);
+                lastPercent = percent;
             }
             return DavResult.NewOk((int)resp.StatusCode);
         }
@@ -243,34 +242,37 @@ public sealed class WebDavClient : IDisposable
     public async Task<(DavResult Result, IReadOnlyList<DavItem> Items)> PropfindDirAsync(string relativeDir)
     {
         var items = new List<DavItem>();
-        string? next = null;
-        var first = true;
-        var pages = 0;
-        do
+        var url = AbsoluteUri(relativeDir + "/");
+        var visited = new HashSet<Uri>();
+        while (visited.Count < 64 && visited.Add(url))
         {
-            var (result, page) = await PropfindPageAsync(relativeDir, next, first).ConfigureAwait(false);
+            var (result, page) = await PropfindPageAsync(url).ConfigureAwait(false);
             if (!result.Ok)
-                return (result, Array.Empty<DavItem>());
-            first = false;
-            pages++;
-            items.AddRange(page.Items);
-            next = _pager.ExtractNextLink(page.NextLinkDescription);
-            if (next is null && page.Items.Count >= PropfindPager.ServerPageSize && !_pager.WarnedIncomplete)
             {
-                _pager.WarnedIncomplete = true;
+                if (visited.Count > 1 && result.Status == DavStatus.NotFound) break;
+                return (result, Array.Empty<DavItem>());
             }
-        } while (next is not null && pages < 64);
-
-        return (DavResult.NewOk(), items);
+            items.AddRange(page.Items);
+            var next = page.NextLink;
+            if (next is null)
+            {
+                if (page.Items.Count >= PropfindPager.ServerPageSize) _pager.WarnedIncomplete = true;
+                return (DavResult.NewOk(), items);
+            }
+            // 分页沿用当前账号，只跟随同源的下一页。
+            if (!Uri.TryCreate(url, next, out var target) || target.Scheme != url.Scheme ||
+                target.IdnHost != url.IdnHost || target.Port != url.Port || target.UserInfo.Length != 0) break;
+            url = target;
+        }
+        return (new DavResult(DavStatus.ProtocolError, null), Array.Empty<DavItem>());
     }
 
-    private async Task<(DavResult, MultistatusParser.Page)> PropfindPageAsync(string relativeDir, string? nextUrl, bool first)
+    private async Task<(DavResult, MultistatusParser.Page)> PropfindPageAsync(Uri uri)
     {
         return await Gate.RunAsync(RequestKind.Propfind, async () =>
         {
             try
             {
-                Uri uri = first ? AbsoluteUri(relativeDir + "/") : new Uri(nextUrl!, UriKind.Absolute);
                 using var req = new HttpRequestMessage(new HttpMethod("PROPFIND"), uri);
                 req.Headers.TryAddWithoutValidation("Depth", "1");
                 AddAuth(req);
@@ -304,13 +306,13 @@ public sealed class WebDavClient : IDisposable
             return DavResult.NewOk(code);
         if (code == 404)
             return new DavResult(DavStatus.NotFound, code);
-        if (code == 405)
+        if (code == 405 && resp.RequestMessage?.Method.Method == "MKCOL")
             return DavResult.NewExists(code); // MKCOL 已存在
         if (code is 401 or 403)
             return new DavResult(DavStatus.AuthError, code);
         if (code == 507)
             return new DavResult(DavStatus.QuotaError, code);
-        if (code == 429 || code == 503)
+        if (code == 429 || (code == 503 && resp.Headers.RetryAfter is not null))
         {
             TimeSpan? retryAfter = null;
             if (resp.Headers.RetryAfter is { } ra)

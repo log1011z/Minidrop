@@ -48,6 +48,21 @@ public class UlidTests
     }
 
     [Fact]
+    public void SharedMonthAndTimestampIgnoreLocalCalendar()
+    {
+        var original = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new("th-TH");
+            var at = new DateTimeOffset(2026, 1, 1, 1, 0, 0, TimeSpan.FromHours(2));
+            Assert.Equal("2025-12", UlidClock.CurrentUtcMonth(at));
+            Assert.Equal("2025-12", UlidClock.MonthFromMs(at.ToUnixTimeMilliseconds()));
+            Assert.Equal("2025-12-31T23:00:00.000Z", MiniDrop.Storage.JobDao.FormatUtc(at));
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = original; }
+    }
+
+    [Fact]
     public void PreviousMonth_WrapsYear()
     {
         Assert.Equal("2026-08", UlidClock.PreviousMonth("2026-09"));

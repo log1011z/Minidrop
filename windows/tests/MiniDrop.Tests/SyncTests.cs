@@ -9,7 +9,6 @@ public class SyncTests : IDisposable
     private readonly AppHarness _h = new();
     private readonly CancellationToken _ct = CancellationToken.None;
 
-    private static readonly DateTimeOffset Sep1 = new(2026, 9, 1, 0, 0, 0, TimeSpan.Zero);
     private static DateTimeOffset CurrentMonth => new(DateTimeOffset.UtcNow.Year,
         DateTimeOffset.UtcNow.Month, 1, 0, 0, 0, TimeSpan.Zero);
 
@@ -24,7 +23,7 @@ public class SyncTests : IDisposable
     public async Task Refresh_CurrentMonth20_SeedsLocal_AndSecondRefreshIsUpToDate()
     {
         for (var i = 0; i < 20; i++)
-            SeedItem(Sep1.AddMilliseconds(i));
+            SeedItem(CurrentMonth.AddMilliseconds(i));
 
         var r1 = await _h.Sync.RefreshAsync(_ct);
         Assert.Equal(20, r1.Added);
@@ -85,12 +84,13 @@ public class SyncTests : IDisposable
     [Fact]
     public async Task Refresh_HandlesTombstones_LocallyAndRemotely()
     {
-        var a = SeedItem(Sep1.AddMilliseconds(1), "要被删除的");
+        var a = SeedItem(CurrentMonth.AddMilliseconds(1), "要被删除的");
         var fileContent = AppHarness.Bytes(16);
         var fileId = Guid.NewGuid().ToString("D");
         _h.Server.PutFile($"/MiniDrop/files/{fileId}", fileContent);
-        var b = Ulid.NewAt(Sep1.AddMilliseconds(2).ToUnixTimeMilliseconds());
-        _h.SeedRemoteMessage("2026-09", b, "带文件的",
+        var b = Ulid.NewAt(CurrentMonth.AddMilliseconds(2).ToUnixTimeMilliseconds());
+        var month = UlidClock.MonthOf(b);
+        _h.SeedRemoteMessage(month, b, "带文件的",
         [
             new MessageJson.DraftFile(fileId, "f.bin", 16, null,
                 Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fileContent)).ToLowerInvariant()),
@@ -103,17 +103,17 @@ public class SyncTests : IDisposable
         Assert.True(_h.Messages.Exists(b));
 
         // 另一设备删除：put 墓碑
-        _h.SeedRemoteTombstone("2026-09", a);
-        _h.SeedRemoteTombstone("2026-09", b);
+        _h.SeedRemoteTombstone(month, a);
+        _h.SeedRemoteTombstone(month, b);
 
         var r2 = await _h.Sync.RefreshAsync(_ct);
         Assert.Equal(0, r2.Added);
         Assert.False(_h.Messages.Exists(a), "命中墓碑的本地消息应被删除");
         Assert.False(_h.Messages.Exists(b));
-        Assert.False(_h.Server.Exists($"/MiniDrop/items/2026-09/{a}.json"), "R∩T 应被收敛");
-        Assert.False(_h.Server.Exists($"/MiniDrop/items/2026-09/{b}.json"));
+        Assert.False(_h.Server.Exists($"/MiniDrop/items/{month}/{a}.json"), "R∩T 应被收敛");
+        Assert.False(_h.Server.Exists($"/MiniDrop/items/{month}/{b}.json"));
         Assert.False(_h.Server.Exists($"/MiniDrop/files/{fileId}"), "引用的文件应被删除");
-        Assert.True(_h.Server.Exists($"/MiniDrop/tombstones/2026-09/{a}.json"), "墓碑保留");
+        Assert.True(_h.Server.Exists($"/MiniDrop/tombstones/{month}/{a}.json"), "墓碑保留");
     }
 
     [Fact]
@@ -121,7 +121,7 @@ public class SyncTests : IDisposable
     {
         _h.Server.ForcePageSize = 5;
         for (var i = 0; i < 12; i++)
-            SeedItem(Sep1.AddMilliseconds(i));
+            SeedItem(CurrentMonth.AddMilliseconds(i));
 
         var r = await _h.Sync.RefreshAsync(_ct);
         Assert.Equal(12, r.Added);
@@ -131,11 +131,14 @@ public class SyncTests : IDisposable
     [Fact]
     public async Task Refresh_ScanError_DoesNotUpdateRefreshTime()
     {
-        SeedItem(Sep1);
+        SeedItem(CurrentMonth);
         _h.Server.FailNext("PROPFIND", 500, 1);
         var r = await _h.Sync.RefreshAsync(_ct);
         Assert.True(r.ScanError);
+        Assert.Equal(ErrorCodes.Server, r.ScanErrorCode);
+        Assert.Equal(1, _h.Server.CountRequests("PROPFIND"));
         Assert.Null(_h.Meta.Get(MetaDao.LastManualRefreshAt));
+        Assert.NotEqual("1", _h.Meta.Get(MetaDao.HistoryInitialized));
     }
 
     [Fact]
@@ -143,7 +146,7 @@ public class SyncTests : IDisposable
     {
         var ids = new List<string>();
         for (var i = 0; i < 40; i++)
-            ids.Add(SeedItem(Sep1.AddMilliseconds(i))); // 同月 40 条
+            ids.Add(SeedItem(CurrentMonth.AddMilliseconds(i))); // 同月 40 条
         ids.Reverse(); // ULID 新→旧
 
         var r1 = await _h.Sync.RefreshAsync(_ct);
@@ -158,17 +161,43 @@ public class SyncTests : IDisposable
     }
 
     [Fact]
+    public async Task LoadOlder_RetryOnlyMissingItems_PreservesNextPageAndRespectsDeletes()
+    {
+        var ids = Enumerable.Range(0, 43).Select(i => SeedItem(CurrentMonth.AddMilliseconds(i))).ToArray();
+        var month = UlidClock.MonthOf(ids[20]);
+        await _h.Sync.RefreshAsync(_ct);
+        foreach (var id in new[] { ids[20], ids[21] })
+            _h.Server.FailNext("GET", 503, 1, $"/MiniDrop/items/{month}/{id}.json");
+        var page = await _h.Sync.LoadOlderAsync(_ct);
+        Assert.Equal(18, page.Added);
+        Assert.True(page.RetryIds.SetEquals([ids[20], ids[21]]));
+        _h.Server.FailNext("PROPFIND", 503, 1);
+        var interrupted = await _h.Sync.LoadOlderAsync(_ct, page.RetryIds);
+        Assert.True(interrupted.ScanError);
+        Assert.Equal(2, interrupted.Failed);
+        _h.SeedRemoteTombstone(month, ids[21]);
+        var retry = await _h.Sync.LoadOlderAsync(_ct, interrupted.RetryIds);
+        Assert.Equal(1, retry.Added);
+        Assert.Empty(retry.RetryIds);
+        Assert.True(_h.Messages.Exists(ids[20]));
+        Assert.False(_h.Messages.Exists(ids[21]));
+        Assert.Equal(ids[3], _h.Meta.Get(MetaDao.HistoryCursorBeforeId));
+        Assert.Equal(3, (await _h.Sync.LoadOlderAsync(_ct)).Added);
+        Assert.Equal(42, _h.Messages.Count());
+    }
+
+    [Fact]
     public async Task LoadOlder_CrossesMonthsWhenExhausted()
     {
-        var prev = new DateTimeOffset(2026, 8, 1, 0, 0, 0, TimeSpan.Zero);
-        var cur = Sep1;
+        var prev = CurrentMonth.AddMonths(-1);
+        var cur = CurrentMonth;
         for (var i = 0; i < 15; i++) SeedItem(cur.AddMilliseconds(i));
         for (var i = 0; i < 30; i++) SeedItem(prev.AddMilliseconds(i));
 
         await _h.Sync.RefreshAsync(_ct); // 15 cur + 5 prev
         Assert.Equal(20, _h.Messages.Count());
         var cursorMonth1 = _h.Meta.Get(MetaDao.HistoryCursorMonth);
-        Assert.Equal("2026-08", cursorMonth1);
+        Assert.Equal(prev.ToString("yyyy-MM"), cursorMonth1);
 
         var r = await _h.Sync.LoadOlderAsync(_ct);
         Assert.Equal(20, r.Added);
@@ -178,13 +207,13 @@ public class SyncTests : IDisposable
     [Fact]
     public async Task Refresh_DoesNotMoveCursorOfInitializedHistory()
     {
-        for (var i = 0; i < 40; i++) SeedItem(Sep1.AddMilliseconds(i));
+        for (var i = 0; i < 40; i++) SeedItem(CurrentMonth.AddMilliseconds(i));
         await _h.Sync.RefreshAsync(_ct);
         await _h.Sync.LoadOlderAsync(_ct);
         var cursorBefore = _h.Meta.Get(MetaDao.HistoryCursorBeforeId);
 
         // 新消息到达后刷新：游标不动
-        SeedItem(Sep1.AddMilliseconds(1000));
+        SeedItem(CurrentMonth.AddMilliseconds(1000));
         await _h.Sync.RefreshAsync(_ct);
         Assert.Equal(cursorBefore, _h.Meta.Get(MetaDao.HistoryCursorBeforeId));
     }
@@ -192,8 +221,8 @@ public class SyncTests : IDisposable
     [Fact]
     public async Task Quarantine_AfterThreeFailures_SkipsGet_UntilSignatureChanges()
     {
-        var id = SeedItem(Sep1, null);
-        var month = "2026-09";
+        var id = SeedItem(CurrentMonth, null);
+        var month = UlidClock.MonthOf(id);
         var path = $"/MiniDrop/items/{month}/{id}.json";
         // 覆盖为非法 JSON
         _h.Server.PutFile(path, "{corrupt"u8.ToArray());
@@ -215,7 +244,7 @@ public class SyncTests : IDisposable
     [Fact]
     public async Task Mutex_SerializesRefreshAndLoadOlder()
     {
-        for (var i = 0; i < 5; i++) SeedItem(Sep1.AddMilliseconds(i));
+        for (var i = 0; i < 5; i++) SeedItem(CurrentMonth.AddMilliseconds(i));
         await _h.Sync.RefreshAsync(_ct);
 
         var busySeen = false;
@@ -227,7 +256,7 @@ public class SyncTests : IDisposable
         }, _ct);
         var refresh = _h.Sync.RefreshAsync(_ct);
         await Task.WhenAll(hold, refresh);
-        Assert.True(busySeen || true); // 互斥由信号量保证；这里验证并发调用不抛异常
+        Assert.True(busySeen);
         Assert.Equal(5, _h.Messages.Count());
     }
 
@@ -235,13 +264,19 @@ public class SyncTests : IDisposable
     public async Task Gap_MessagesBeyondWindow_RequireLoadOlder()
     {
         // 两次刷新间新增 35 条 → 刷新只取最新 20，中间 15 条靠加载更早
+        for (var i = 0; i < 20; i++)
+            SeedItem(CurrentMonth.AddMilliseconds(i));
+        await _h.Sync.RefreshAsync(_ct);
+        var cursor = _h.Meta.Get(MetaDao.HistoryCursorBeforeId);
         for (var i = 0; i < 35; i++)
-            SeedItem(Sep1.AddMilliseconds(i));
+            SeedItem(CurrentMonth.AddMilliseconds(20 + i));
         var r = await _h.Sync.RefreshAsync(_ct);
         Assert.Equal(20, r.Added);
+        Assert.Equal(cursor, _h.Meta.Get(MetaDao.HistoryCursorBeforeId));
         var r2 = await _h.Sync.LoadOlderAsync(_ct);
         Assert.Equal(15, r2.Added);
-        Assert.Equal(35, _h.Messages.Count());
+        Assert.Equal(55, _h.Messages.Count());
+        Assert.Equal(55, _h.Server.CountRequests("GET /MiniDrop/items/"));
     }
 
     public void Dispose() => _h.Dispose();

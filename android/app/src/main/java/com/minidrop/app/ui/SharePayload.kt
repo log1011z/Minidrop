@@ -23,12 +23,18 @@ data class SharePayload(val text: String?, val uris: List<Uri>) {
                 for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let(uris::add)
             }
             if (uris.isEmpty()) intent.data?.let(uris::add)
-            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-                ?: if (uris.isEmpty() && clip != null) {
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() }
+                ?: if (clip != null) {
                     (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).text?.toString() }
                         .joinToString("\n").takeIf { it.isNotBlank() }
                 } else null
-            return SharePayload(text, uris.toList())
+            // 浏览器有时只将网页地址放在 ClipData 或 data 中。按文字分享，避免当作附件读取。
+            val (links, files) = uris.partition {
+                it.scheme.equals("https", ignoreCase = true) || it.scheme.equals("http", ignoreCase = true)
+            }
+            val missing = links.map(Uri::toString).filterNot { text?.contains(it) == true }
+            val body = if (missing.isEmpty()) text else (listOfNotNull(text) + missing).joinToString("\n")
+            return SharePayload(body, files)
         }
     }
 }

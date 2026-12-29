@@ -97,5 +97,6 @@ public sealed class TransferRegistry
         if (_downloads.TryRemove(fileId, out var d)) { d.Cancel(); d.Dispose(); }
     }
 
+    public bool HasActiveTransfers => !_uploads.IsEmpty || !_downloads.IsEmpty;
     public bool IsDownloading(string fileId) => _downloads.ContainsKey(fileId);
 }
