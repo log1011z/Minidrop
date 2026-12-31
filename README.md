@@ -2,9 +2,9 @@
 
 通过自己的 WebDAV 目录，在 Windows 与 Android 之间传递文字、图片和文件。
 
-**[Windows 免安装版](../../releases/download/v1.1.2/MiniDrop-1.1.2-windows-x64.exe)** · [Windows 精简版](../../releases/download/v1.1.2/MiniDrop-1.1.2-windows-x64-framework-dependent.exe) · [Android v1.1](../../releases/download/v1.1/MiniDrop-1.1-release.apk)
+**[Windows 免安装版](../../releases/download/v1.1.2/MiniDrop-1.1.2-windows-x64.exe)** · [Windows 精简版](../../releases/download/v1.1.2/MiniDrop-1.1.2-windows-x64-framework-dependent.exe) · **[Android v1.1.2](../../releases/download/v1.1.2/MiniDrop-1.1.2-release.apk)**
 
-Windows v1.1.2 支持 x64。免安装版可直接运行，精简版需要 .NET Desktop Runtime 10。升级前请先从托盘退出旧版。
+v1.1.2 支持 Windows x64 和 Android 8.0 及以上。Windows 精简版需要 .NET Desktop Runtime 10，升级前请先从托盘退出旧版。Android v1.1 正式版可直接覆盖安装。
 
 ## 开始使用
 
