@@ -31,7 +31,10 @@ public sealed record RemoteFile(
     string Name,
     long Size,
     string? Mime,
-    string? Sha256);
+    string? Sha256,
+    string? VersionRoot = null,
+    int VersionNumber = 1,
+    int ChunkSize = 0);
 
 public sealed record Tombstone(
     string Id,

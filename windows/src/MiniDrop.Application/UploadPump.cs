@@ -45,6 +45,7 @@ public sealed class UploadPump(
     /// <summary>UI/宿主可挂接该事件做进度刷新等副作用。</summary>
     public event Action? WakeRequested;
     public event Action? UploadFailed;
+    public event Action? VersionPublished;
 
     /// <summary>启动宿主后台循环：唯一消费者。等待 Wake 信号或最近 retry_wait 到期，二者任一触发即消费队列。</summary>
     public void StartBackgroundLoop(CancellationToken ct)
@@ -187,8 +188,8 @@ public sealed class UploadPump(
             return fi;
         }
 
-        // Partial bytes from a previous failed PUT are not committed and will be sent again.
-        long completed = files.Where(f => f.State == FileStates.Uploaded).Sum(f => f.Size);
+        // 只以收到成功响应的块为准，传输中的界面进度不作为断点。
+        long completed = files.Sum(f => f.State == FileStates.Uploaded ? f.Size : f.UploadedBytes);
         _jobs.SetProgress(job.MessageId, completed);
         foreach (var file in files)
         {
@@ -200,30 +201,40 @@ public sealed class UploadPump(
             if (fi is null) return;
 
             _files.SetState(file.FileId, FileStates.Uploading);
-            var throttled = new ProgressThrottle(job.MessageId, completed, _jobs);
             await using var stream = fi.Open(FileMode.Open, FileAccess.Read, FileShare.Read);
             using var hashing = new HashingReadStream(stream, null);
-            var put = await client.PutAsync(RemotePaths.FilePath(file.FileId), hashing, file.Size,
-                "application/octet-stream", throttled, ct).ConfigureAwait(false);
-
-            if (put.Ok)
+            var offset = file.UploadedBytes;
+            if (offset > 0)
             {
-                var sha = Convert.ToHexString(hashing.FlushHash()).ToLowerInvariant();
-                _files.SetUploaded(file.FileId, sha);
-                completed += file.Size;
-                _jobs.SetProgress(job.MessageId, completed);
+                // 补算本地已传前缀，保持整文件 SHA-256，不再向云端发送这部分。
+                var buffer = new byte[64 * 1024];
+                while (hashing.Position < offset)
+                    await hashing.ReadExactlyAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, offset - hashing.Position)), ct)
+                        .ConfigureAwait(false);
             }
-            else
+
+            do
             {
-                _files.SetState(file.FileId, FileStates.Pending);
-                if (ClassifyTransient(put, out var code, out var retryAfter, out var putDetail))
+                var length = file.ChunkSize == 0 ? file.Size : Math.Min(file.ChunkSize, file.Size - offset);
+                var path = RemotePaths.PartPath(file.FileId, offset, file.ChunkSize);
+                var put = await client.PutAsync(path, hashing, length, "application/octet-stream",
+                    new ProgressThrottle(job.MessageId, completed, _jobs), ct).ConfigureAwait(false);
+                if (!put.Ok)
                 {
-                    ToRetryWait(job, code!, retryAfter, putDetail);
+                    _files.SetState(file.FileId, FileStates.Pending);
+                    _jobs.SetProgress(job.MessageId, completed);
+                    if (ClassifyTransient(put, out var code, out var retryAfter, out var putDetail))
+                        ToRetryWait(job, code!, retryAfter, putDetail);
+                    else
+                        FailJob(job, code!, Describe(put), null);
                     return;
                 }
-                FailJob(job, code!, Describe(put), null);
-                return;
-            }
+                offset += length;
+                completed += length;
+                if (offset < file.Size) _files.SaveCheckpoint(file.FileId, offset);
+                else _files.SetUploaded(file.FileId, Convert.ToHexStringLower(hashing.FlushHash()));
+                _jobs.SetProgress(job.MessageId, completed);
+            } while (offset < file.Size);
         }
 
         // 发布前再核对源文件（前后核对，Windows）
@@ -237,13 +248,15 @@ public sealed class UploadPump(
             msg.DeviceName,
             DateTimeOffset.Parse(msg.CreatedAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal),
             msg.Text,
-            _files.GetByMessage(msg.Id).Select(f => new MessageJson.DraftFile(f.FileId, f.Name, f.Size, f.Mime, f.Sha256)).ToList());
+            _files.GetByMessage(msg.Id).Select(f => new MessageJson.DraftFile(
+                f.FileId, f.Name, f.Size, f.Mime, f.Sha256, f.VersionRoot, f.VersionNumber, f.ChunkSize)).ToList());
         var json = MessageJson.Serialize(draft);
 
         var putJson = await client.PutAsync(RemotePaths.MessagePath(msg.RemoteMonth, msg.Id), json, "application/json").ConfigureAwait(false);
         if (putJson.Ok)
         {
             _jobs.Delete(job.MessageId);
+            if (files.Any(f => f.VersionRoot is not null)) VersionPublished?.Invoke();
             log.Info("pump", "published message");
             return;
         }

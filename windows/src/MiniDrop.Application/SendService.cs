@@ -30,10 +30,13 @@ public sealed class SendService(
         return EnqueueAsync(text!, []);
     }
 
-    public Task<SendResult> EnqueueFilesAsync(IReadOnlyList<string> paths, string? text = null)
+    public Task<SendResult> EnqueueFilesAsync(IReadOnlyList<string> paths, string? text = null,
+        string? versionOf = null, bool keepName = false)
     {
         if (paths.Count == 0)
             return Task.FromResult(SendResult.Fail("没有文件"));
+        if (versionOf is not null && paths.Count != 1)
+            return Task.FromResult(SendResult.Fail("回传新版只能选择一个文件"));
         if (paths.Count > Limits.MaxFiles)
             return Task.FromResult(SendResult.Fail($"一次最多 {Limits.MaxFiles} 个文件"));
         if (text is not null && System.Text.Encoding.UTF8.GetByteCount(text) > Limits.MaxTextBytes)
@@ -62,10 +65,11 @@ public sealed class SendService(
             }
         }
 
-        return EnqueueAsync(string.IsNullOrWhiteSpace(text) ? null : text, infos);
+        return EnqueueAsync(string.IsNullOrWhiteSpace(text) ? null : text, infos, versionOf, keepName);
     }
 
-    private async Task<SendResult> EnqueueAsync(string? text, IReadOnlyList<(string Path, long Size, long MtimeMs)> files)
+    private Task<SendResult> EnqueueAsync(string? text, IReadOnlyList<(string Path, long Size, long MtimeMs)> files,
+        string? versionOf = null, bool keepName = false)
     {
         var opt = options();
         var id = Ulid.New();
@@ -85,22 +89,41 @@ public sealed class SendService(
             SourcePath: f.Path,
             SourceModifiedAt: f.MtimeMs,
             CachePath: null,
-            State: FileStates.Pending)).ToList();
+            State: FileStates.Pending,
+            ChunkSize: f.Size > Limits.ChunkSize ? Limits.ChunkSize : 0)).ToList();
 
-        db.Write(tx =>
+        var result = db.Write(tx =>
         {
+            var dao = new FileDao(db);
+            if (versionOf is not null)
+            {
+                var history = dao.Versions(versionOf, tx);
+                var source = history.FirstOrDefault(r => r.File.FileId == versionOf);
+                if (source is null) return SendResult.Fail("原文件已删除或过期");
+                if (source.JobState is not null) return SendResult.Fail("请先完成原文件的投递");
+                if (history[0].File.VersionNumber == int.MaxValue) return SendResult.Fail("版本号已达上限");
+                fileRows[0] = fileRows[0] with
+                {
+                    Name = keepName ? source.File.Name : fileRows[0].Name,
+                    Mime = keepName ? source.File.Mime : fileRows[0].Mime,
+                    VersionRoot = source.File.VersionRoot ?? source.File.FileId,
+                    VersionNumber = history[0].File.VersionNumber + 1,
+                };
+            }
             new MessageDao(db).Insert(tx, new MessageRow(
                 id, month, opt.DeviceId.ToString("D"), opt.DeviceName,
                 now, string.IsNullOrWhiteSpace(text) ? null : text, Direction.Out, now));
             foreach (var f in fileRows)
-                new FileDao(db).Insert(tx, f);
+                dao.Insert(tx, f);
             new JobDao(db).Insert(tx, new JobRow(
                 id, JobState.Queued, 0, null, 0, bytesTotal, null, null, now, now));
+            return SendResult.Success(id);
         });
+        if (!result.Ok) return Task.FromResult(result);
 
         log.Info("send", $"enqueued type={(files.Count > 0 ? "files+text" : "text")} files={files.Count}");
         trigger.Wake();
-        return SendResult.Success(id);
+        return Task.FromResult(result);
     }
 
     internal static string FormatBytes(long bytes)

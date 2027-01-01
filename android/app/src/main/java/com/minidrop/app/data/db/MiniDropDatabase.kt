@@ -16,6 +16,8 @@ import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import android.content.Context
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 @Entity(tableName = "meta")
 data class MetaEntity(@PrimaryKey val key: String, val value: String)
@@ -54,6 +56,7 @@ data class FavoriteEntity(@PrimaryKey @ColumnInfo(name = "message_id") val messa
     tableName = "files",
     indices = [
         Index(value = ["message_id", "idx"], unique = true, name = "idx_files_message"),
+        Index(value = ["version_root"], name = "idx_files_version_root"),
     ],
     foreignKeys = [
         ForeignKey(
@@ -75,6 +78,19 @@ data class FileEntity(
     @ColumnInfo(name = "source_modified_at") val sourceModifiedAt: Long?,
     @ColumnInfo(name = "cache_path") val cachePath: String?,
     val state: String,
+    @ColumnInfo(name = "version_root") val versionRoot: String? = null,
+    @ColumnInfo(name = "version_number", defaultValue = "1") val versionNumber: Int = 1,
+    @ColumnInfo(name = "cache_modified_at") val cacheModifiedAt: Long? = null,
+    @ColumnInfo(name = "chunk_size", defaultValue = "0") val chunkSize: Int = 0,
+    @ColumnInfo(name = "uploaded_bytes", defaultValue = "0") val uploadedBytes: Long = 0,
+)
+
+data class FileVersionRow(
+    @androidx.room.Embedded val file: FileEntity,
+    val deviceName: String,
+    val createdAt: String,
+    val note: String?,
+    val jobState: String?,
 )
 
 @Entity(
@@ -137,6 +153,7 @@ data class TimelineRow(
     val jobErrorMessage: String?,
     val favorite: Boolean,
     @Relation(parentColumn = "id", entityColumn = "message_id") val files: List<FileEntity>,
+    val foldedIds: String? = null,
 )
 
 @Dao
@@ -201,23 +218,43 @@ interface MessageDao {
     @Query("DELETE FROM favorites WHERE message_id = :id")
     suspend fun removeFavorite(id: String)
 
+    // 按已发布的最高版本折叠，排序与版本历史一致。混合投递只隐藏其中的旧版。
     @Transaction
     @Query(
-        """SELECT m.id AS id, m.remote_month AS remoteMonth, m.device_id AS deviceId,
+        """WITH latest AS (
+               SELECT r.version_root AS root, (
+                   SELECT v.file_id FROM files v
+                   WHERE v.version_root = r.version_root
+                     AND NOT EXISTS (SELECT 1 FROM upload_jobs q WHERE q.message_id = v.message_id)
+                   ORDER BY v.version_number DESC, v.message_id DESC, v.file_id DESC LIMIT 1
+               ) AS newest
+               FROM files r WHERE r.version_root IS NOT NULL AND :query = '' AND :filter NOT IN ('FAVORITES', 'PENDING')
+               GROUP BY r.version_root
+           ), folded AS (
+               SELECT f.message_id, group_concat(f.file_id) AS ids, count(*) AS n
+               FROM latest JOIN files f ON f.file_id = latest.root OR f.version_root = latest.root
+               WHERE f.file_id <> latest.newest
+               GROUP BY f.message_id
+           )
+           SELECT m.id AS id, m.remote_month AS remoteMonth, m.device_id AS deviceId,
            m.device_name AS deviceName, m.created_at AS createdAt, m.text AS text,
            m.direction AS direction, m.received_at AS receivedAt,
            j.state AS jobState, j.attempts AS jobAttempts, j.next_attempt_at AS jobNextAttemptAt,
            j.bytes_done AS jobBytesDone, j.bytes_total AS jobBytesTotal,
-           j.error_code AS jobErrorCode, j.error_message AS jobErrorMessage, fav.message_id IS NOT NULL AS favorite
+           j.error_code AS jobErrorCode, j.error_message AS jobErrorMessage, fav.message_id IS NOT NULL AS favorite,
+           h.ids AS foldedIds
            FROM messages m LEFT JOIN upload_jobs j ON j.message_id = m.id
            LEFT JOIN favorites fav ON fav.message_id = m.id
-           WHERE (:query = '' OR instr(lower(m.text), lower(:query))
+           LEFT JOIN folded h ON h.message_id = m.id AND j.message_id IS NULL AND m.id <> :contextId
+           WHERE (h.ids IS NULL OR h.n < (SELECT count(*) FROM files WHERE message_id = m.id))
+           AND (:query = '' OR instr(lower(m.text), lower(:query))
              OR instr(lower(m.device_name), lower(:query))
              OR EXISTS (SELECT 1 FROM files WHERE message_id = m.id AND instr(lower(name), lower(:query))))
            AND (:filter = 'ALL'
              OR (:filter = 'TEXT' AND length(trim(m.text)) > 0)
              OR (:filter = 'FILES' AND EXISTS (SELECT 1 FROM files WHERE message_id = m.id))
              OR (:filter = 'IMAGES' AND EXISTS (SELECT 1 FROM files WHERE message_id = m.id AND
+                (h.ids IS NULL OR instr(',' || h.ids || ',', ',' || file_id || ',') = 0) AND
                 (mime LIKE 'image/%' OR lower(name) GLOB '*.png' OR lower(name) GLOB '*.jpg' OR lower(name) GLOB '*.jpeg'
                  OR lower(name) GLOB '*.gif' OR lower(name) GLOB '*.webp' OR lower(name) GLOB '*.bmp'
                  OR lower(name) GLOB '*.heic' OR lower(name) GLOB '*.heif')))
@@ -225,11 +262,35 @@ interface MessageDao {
              OR (:filter = 'FAVORITES' AND fav.message_id IS NOT NULL))
            ORDER BY m.created_at DESC, m.id DESC LIMIT :limit""",
     )
-    fun timelineFlow(limit: Int, filter: String = "ALL", query: String = ""): kotlinx.coroutines.flow.Flow<List<TimelineRow>>
+    fun timelineRows(limit: Int, filter: String, query: String, contextId: String): Flow<List<TimelineRow>>
+
+    fun timelineFlow(limit: Int, filter: String = "ALL", query: String = "", contextId: String = "") =
+        timelineRows(limit, filter, query, contextId).map { rows ->
+            rows.map { row ->
+                val hidden = row.foldedIds?.split(',')?.toSet()
+                if (hidden == null) row else row.copy(files = row.files.filterNot { it.fileId in hidden })
+            }
+        }
 }
+
+private const val FILE_VERSIONS = """
+    SELECT f.*, m.device_name AS deviceName, m.created_at AS createdAt, m.text AS note, j.state AS jobState
+    FROM files src JOIN files f ON f.file_id = COALESCE(src.version_root, src.file_id)
+                               OR f.version_root = COALESCE(src.version_root, src.file_id)
+    JOIN messages m ON m.id = f.message_id
+    LEFT JOIN upload_jobs j ON j.message_id = m.id
+    WHERE src.file_id = :fileId
+    ORDER BY f.version_number DESC, f.message_id DESC, f.file_id DESC
+"""
 
 @Dao
 interface FileDao {
+    @Query(FILE_VERSIONS)
+    suspend fun versions(fileId: String): List<FileVersionRow>
+
+    @Query(FILE_VERSIONS)
+    fun observeVersions(fileId: String): kotlinx.coroutines.flow.Flow<List<FileVersionRow>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: FileEntity)
 
@@ -245,11 +306,14 @@ interface FileDao {
     @Query("UPDATE files SET state = :state WHERE file_id = :fileId")
     suspend fun setState(fileId: String, state: String)
 
-    @Query("UPDATE files SET state = 'uploaded', sha256 = :sha256 WHERE file_id = :fileId")
+    @Query("UPDATE files SET uploaded_bytes = :bytes WHERE file_id = :fileId")
+    suspend fun saveCheckpoint(fileId: String, bytes: Long)
+
+    @Query("UPDATE files SET state = 'uploaded', sha256 = :sha256, uploaded_bytes = size WHERE file_id = :fileId")
     suspend fun setUploaded(fileId: String, sha256: String)
 
-    @Query("UPDATE files SET cache_path = :path, state = :state WHERE file_id = :fileId")
-    suspend fun setCachePath(fileId: String, path: String, state: String)
+    @Query("UPDATE files SET cache_path = :path, cache_modified_at = :modified, state = :state WHERE file_id = :fileId")
+    suspend fun setCachePath(fileId: String, path: String, state: String, modified: Long? = null)
 
     @Query("UPDATE files SET state = :to WHERE message_id = :messageId AND state = :from")
     suspend fun setStateBulk(messageId: String, from: String, to: String)
@@ -417,7 +481,7 @@ interface SyncMonthDao {
         MetaEntity::class, MessageEntity::class, FileEntity::class, FavoriteEntity::class,
         UploadJobEntity::class, RejectedItemEntity::class, SyncMonthEntity::class,
     ],
-    version = 2,
+    version = 4,
     exportSchema = false,
 )
 abstract class MiniDropDatabase : RoomDatabase() {
@@ -437,9 +501,26 @@ abstract class MiniDropDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE files ADD COLUMN version_root TEXT")
+                db.execSQL("ALTER TABLE files ADD COLUMN cache_modified_at INTEGER")
+                db.execSQL("ALTER TABLE files ADD COLUMN version_number INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("CREATE INDEX idx_files_version_root ON files(version_root)")
+            }
+        }
+
+        val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE files ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE files ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("DELETE FROM rejected_items WHERE reason_code = 'SCHEMA_VERSION'")
+            }
+        }
+
         fun build(context: Context): MiniDropDatabase {
             val db = Room.databaseBuilder(context, MiniDropDatabase::class.java, "minidrop.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .addCallback(object : androidx.room.RoomDatabase.Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         // 与设计文档 §4.1 一致的外键（Room 不生成 CHECK/外键时在此补齐）

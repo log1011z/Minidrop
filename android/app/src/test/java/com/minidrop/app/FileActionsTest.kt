@@ -8,11 +8,14 @@ import androidx.room.Room
 import com.minidrop.app.core.FileStates
 import com.minidrop.app.data.SettingsStore
 import com.minidrop.app.data.db.MiniDropDatabase
+import com.minidrop.app.sync.DeleteService
 import com.minidrop.app.sync.DownloadService
+import com.minidrop.app.sync.SyncCoordinator
 import com.minidrop.app.sync.SendResult
 import com.minidrop.app.sync.SendService
 import com.minidrop.app.sync.StagedFile
 import com.minidrop.app.ui.TimelineViewModel
+import com.minidrop.app.ui.SharePayload
 import com.minidrop.app.webdav.WebDavClient
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -64,7 +67,9 @@ class FileActionsTest {
         }.build()
         WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.set(dav, transport)
         val send = SendService(app, db, { 1024 }, { UUID.randomUUID().toString() }, { "Android" }, {})
-        for ((name, value) in mapOf("db" to db, "settings" to SettingsStore(app), "download" to DownloadService(app, db, { dav }))) {
+        val delete = DeleteService(db, { dav }, { UUID.randomUUID().toString() }, SyncCoordinator(db, { dav }) { 1024L })
+        for ((name, value) in mapOf("db" to db, "settings" to SettingsStore(app), "delete" to delete,
+            "download" to DownloadService(app, db, { dav }))) {
             MiniDropApp::class.java.getDeclaredField(name).apply { isAccessible = true }.set(app, value)
         }
         val source = File(app.cacheDir, "document.txt").apply { writeBytes(content) }
@@ -114,6 +119,42 @@ class FileActionsTest {
         val file = db.fileDao().getById(fileId)!!
         db.fileDao().upsert(file.copy(fileId = UUID.randomUUID().toString(), idx = 1, name = "second.txt"))
         return db.messageDao().timelineFlow(1).first().single().copy(direction = "in")
+    }
+
+    @Test fun bulkDeletionHonorsTheConfirmedLocalOrPublishedState() = runBlocking {
+        val dao = db.messageDao()
+        val first = dao.timelineFlow(1).first().single()
+        // While a local confirmation is displayed a pending upload can complete.
+        db.jobDao().delete(first.id)
+        val localId = com.minidrop.app.core.Ulid.newUlid()
+        dao.upsert(dao.getById(first.id)!!.copy(id = localId))
+        db.jobDao().insert(com.minidrop.app.data.db.UploadJobEntity(localId, "queued", 0, null, 0, 0, null, null, "now", "now"))
+        val local = dao.timelineFlow(5, "PENDING").first().single()
+        vm.delete(listOf(first, local))
+        withTimeout(5000) { while (dao.getById(localId) != null) delay(10) }
+        assertNotNull(dao.getById(first.id))
+        assertEquals(0, gets)
+        withTimeout(5000) { vm.uiState.first { !it.busy && it.statusText.startsWith("已删除 1/2") } }
+        val otherId = com.minidrop.app.core.Ulid.newUlid()
+        dao.upsert(dao.getById(first.id)!!.copy(id = otherId))
+        vm.delete(dao.timelineFlow(5).first())
+        withTimeout(5000) { while (dao.count() != 0L) delay(10) }
+        assertTrue(gets >= 2)
+    }
+
+    @Test fun selectionDownloadsFilesAcrossPublishedCardsWithoutOpeningThem() = runBlocking {
+        val dao = db.messageDao()
+        val first = db.fileDao().getById(fileId)!!
+        db.jobDao().delete(first.messageId)
+        val second = dao.getById(first.messageId)!!.copy(id = "another")
+        dao.upsert(second)
+        db.fileDao().upsert(first.copy(fileId = UUID.randomUUID().toString(), messageId = second.id, name = "other.txt"))
+        val selected = dao.timelineFlow(5).first()
+        vm.downloadSelection(selected)
+        vm.batches.value[first.messageId]?.join()
+        assertEquals(2, gets)
+        assertTrue(dao.timelineFlow(5).first().flatMap { it.files }.all { it.state == FileStates.CACHED })
+        assertNull(shadowOf(app).nextStartedActivity)
     }
 
     @Test fun batchSkipsCachedFilesAndRetriesOnlyFailures() = runBlocking {
@@ -181,6 +222,69 @@ class FileActionsTest {
         assertEquals(listOf("document.txt", "第二个.pdf"), streams.map { it.getQueryParameter("displayName") })
         assertEquals(streams, List(2) { intent.clipData!!.getItemAt(it).uri })
         assertTrue(streams.all { it.scheme == "content" })
+    }
+
+    @Test fun sharingSeveralMessagesKeepsOrderTextAndCachedFiles() = runBlocking {
+        val original = db.messageDao().timelineFlow(1).first().single().copy(text = "会议记录")
+        val second = db.messageDao().getById(original.id)!!.copy(id = "next", text = "设计图\n第二版")
+        db.messageDao().upsert(second)
+        db.fileDao().upsert(original.files.single().copy(fileId = UUID.randomUUID().toString(), messageId = second.id, name = "note.txt"))
+        val next = db.messageDao().timelineFlow(2).first().single { it.id == second.id }
+        vm.shareSelection(listOf(next, original))
+        vm.batches.value[original.id]?.join()
+        @Suppress("DEPRECATION")
+        val share = shadowOf(app).nextStartedActivity.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND_MULTIPLE, share.action)
+        val payload = SharePayload.from(share)
+        assertEquals("设计图\n第二版\n\n会议记录", payload.text)
+        assertEquals(listOf("note.txt", "document.txt"), payload.uris.map { it.getQueryParameter("displayName") })
+        assertEquals(2, gets)
+        assertTrue(vm.batches.value.isEmpty())
+
+        vm.shareSelection(listOf(original, next.copy(files = emptyList())))
+        vm.batches.value[original.id]?.join()
+        @Suppress("DEPRECATION")
+        val single = shadowOf(app).nextStartedActivity.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND, single.action)
+        assertEquals(1, SharePayload.from(single).uris.size)
+        assertEquals("会议记录\n\n设计图\n第二版", single.getStringExtra(Intent.EXTRA_TEXT))
+        assertEquals(2, gets)
+    }
+
+    @Test fun sharingMixedMessageSkipsItsFoldedAttachment() = runBlocking {
+        val original = batchRow()
+        val dao = db.messageDao()
+        val revision = dao.getById(original.id)!!.copy(id = "revision")
+        dao.upsert(revision)
+        val file = original.files.single { it.fileId == fileId }
+        db.fileDao().upsert(file.copy(fileId = UUID.randomUUID().toString(), messageId = revision.id,
+            versionRoot = fileId, versionNumber = 2))
+        // batchRow 从本机发送队列创建投递，发布前不应折叠。
+        assertEquals(2, dao.timelineFlow(5, "PENDING").first().single().files.size)
+        db.jobDao().delete(original.id)
+        val mixed = dao.timelineFlow(5).first().single { it.id == original.id }
+        assertEquals("second.txt", mixed.files.single().name)
+        vm.shareSelection(listOf(mixed))
+        vm.batches.value[mixed.id]?.join()
+        @Suppress("DEPRECATION")
+        val shared = shadowOf(app).nextStartedActivity.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals("second.txt", SharePayload.from(shared).uris.single().getQueryParameter("displayName"))
+        assertEquals(1, gets)
+        assertEquals(FileStates.REMOTE, db.fileDao().getById(fileId)?.state)
+    }
+
+    @Test fun sharingAcrossRowsCannotSendAPartialSelection() = runBlocking {
+        val row = db.messageDao().timelineFlow(1).first().single()
+        val second = db.messageDao().getById(row.id)!!.copy(id = "other")
+        db.messageDao().upsert(second)
+        db.fileDao().upsert(row.files.single().copy(fileId = UUID.randomUUID().toString(), messageId = second.id))
+        val rows = db.messageDao().timelineFlow(2).first()
+        beforeResponse = { responseCode = if (gets == 2) 503 else 200 }
+        vm.shareSelection(rows)
+        vm.batches.value[row.id]?.join()
+        assertEquals(2, gets)
+        assertTrue(vm.batches.value.isEmpty())
+        assertNull(shadowOf(app).nextStartedActivity)
     }
 
     @Test fun cancellingBatchDoesNotStartNextFile() = runBlocking {
@@ -258,6 +362,36 @@ class FileActionsTest {
         vm.openFile(fileId)
         awaitAction()
         assertEquals(Intent.ACTION_VIEW, shadowOf(app).nextStartedActivity.action)
+    }
+
+    @Test fun openingAnImageFromHistoryShowsItImmediatelyAfterDownload() = runBlocking {
+        val file = db.fileDao().getById(fileId)!!
+        db.fileDao().upsert(file.copy(name = "v2.png", mime = "image/png"))
+        vm.openVersion(fileId)
+        awaitAction()
+        assertEquals("v2.png", vm.imagePreview.value?.selected?.name)
+        assertEquals(1, gets)
+    }
+
+    @Test fun identifiesDownloadsEditedInTheSystemFolderWithoutReadingTheContent() = runBlocking {
+        val uri = Uri.parse("content://documents/edited.txt")
+        val file = db.fileDao().getById(fileId)!!.copy(cachePath = uri.toString(), cacheModifiedAt = 100L)
+        fun metadata(size: Long, modified: Long) {
+            val provider = object : androidx.core.content.FileProvider() {
+                override fun query(
+                    uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?,
+                ) = android.database.MatrixCursor(arrayOf(android.provider.OpenableColumns.SIZE,
+                    android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED)).apply { addRow(arrayOf(size, modified)) }
+            }
+            org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("documents", provider)
+        }
+        metadata(file.size, 100L)
+        assertNull(vm.editedDownload(file))
+        metadata(file.size, 200L)
+        assertEquals(uri, vm.editedDownload(file))
+        metadata(file.size + 3, 100L)
+        assertEquals(uri, vm.editedDownload(file.copy(cacheModifiedAt = null)))
+        assertEquals(0, gets)
     }
 
     @Test fun imageDownloadWaitsForNextTapBeforeOpeningBuiltInPreview() = runBlocking {

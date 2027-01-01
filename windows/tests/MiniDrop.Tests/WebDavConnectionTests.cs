@@ -9,6 +9,34 @@ namespace MiniDrop.Tests;
 public class WebDavConnectionTests
 {
     [Fact]
+    public async Task SystemProxySettingRoutesMetadataAndFileUploadsSeparatelyFromDirectRequests()
+    {
+        using var destination = new FakeWebDavServer();
+        using var proxy = new FakeWebDavServer();
+        var previous = HttpClient.DefaultProxy;
+        try
+        {
+            HttpClient.DefaultProxy = new WebProxy(proxy.RootUrl);
+            var options = new WebDavOptions { RootUrl = destination.RootUrl, Account = "test", PasswordProvider = () => "test" };
+            using var direct = new WebDavClient(options);
+            using var system = new WebDavClient(options with { UseSystemProxy = true });
+            destination.PutFile("/MiniDrop/item", [1]);
+            proxy.FailNext("GET", 503, 1);
+            proxy.FailNext("PUT", 503, 1);
+            Assert.True((await direct.GetBytesAsync("item", 128)).Result.Ok);
+            Assert.Equal(DavStatus.ServerError, (await system.GetBytesAsync("item", 128)).Result.Status);
+            using var source = new MemoryStream([1, 2, 3]);
+            var uploaded = await system.PutAsync("attachment", source, source.Length, "application/octet-stream", null, default);
+            Assert.Equal(DavStatus.ServerError, uploaded.Status);
+            Assert.Equal(1, proxy.CountRequests("GET "));
+            Assert.Equal(1, proxy.CountRequests("PUT "));
+            Assert.Equal(1, destination.CountRequests("GET "));
+            Assert.Equal(0, destination.CountRequests("PUT "));
+        }
+        finally { HttpClient.DefaultProxy = previous; }
+    }
+
+    [Fact]
     public async Task ServiceUnavailable_IsRateLimitedOnlyWithRetryAfter()
     {
         using var server = new FakeWebDavServer();
@@ -82,6 +110,28 @@ public class WebDavConnectionTests
         Assert.Equal("abc", item.Etag);
         Assert.Equal(12L, item.Length);
         Assert.Equal("?page=2&source=list", page.NextLink);
+    }
+
+    [Fact]
+    public async Task StalledDownloadPreservesBytesForRangeRetry()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        using var client = new WebDavClient(new WebDavOptions
+        {
+            RootUrl = $"http://{listener.LocalEndpoint}/dav/",
+            Account = "test", PasswordProvider = () => "test", Timeout = TimeSpan.FromSeconds(1),
+        });
+        using var part = new MemoryStream();
+        var download = client.GetStreamAsync("test", part, 6, null, timeout.Token);
+        using var socket = await listener.AcceptTcpClientAsync(timeout.Token);
+        var stream = socket.GetStream();
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        while (await reader.ReadLineAsync(timeout.Token) is { Length: > 0 }) { }
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc"u8.ToArray(), timeout.Token);
+        Assert.Equal(DavStatus.NetworkError, (await download).Status);
+        Assert.Equal("abc", Encoding.ASCII.GetString(part.ToArray()));
     }
 
     [Fact]

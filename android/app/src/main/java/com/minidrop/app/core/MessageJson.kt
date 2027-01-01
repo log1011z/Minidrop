@@ -35,7 +35,7 @@ object MessageJson {
         // version
         val versionEl = root["version"] as? JsonPrimitive
         val version = if (versionEl != null && !versionEl.isString) versionEl.longOrNull else null
-        if (version == null || version != 1L) {
+        if (version != 1L && version != 2L) {
             return MessageParseResult(false, null, RejectReasons.SCHEMA_VERSION)
         }
 
@@ -152,13 +152,32 @@ object MessageJson {
                         else -> return MessageParseResult(false, null, RejectReasons.BAD_JSON)
                     }
 
-                    list.add(RemoteFile(fid, name, size, mime, sha))
+                    var versionRoot: String? = null
+                    var number = 1
+                    if ("version_root" in obj || "version_number" in obj) {
+                        versionRoot = (obj["version_root"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        number = (obj["version_number"] as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull() ?: 0
+                        if (!isUuidV4(versionRoot) || fid.equals(versionRoot, ignoreCase = true) || number < 2) {
+                            return MessageParseResult(false, null, RejectReasons.BAD_FILE_VERSION)
+                        }
+                    }
+                    val chunkSize = if ("chunk_size" in obj) {
+                        val value = (obj["chunk_size"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+                        if (version != 2L || value != Limits.CHUNK_SIZE.toLong() || size <= Limits.CHUNK_SIZE) {
+                            return MessageParseResult(false, null, RejectReasons.BAD_FILE_SIZE)
+                        }
+                        Limits.CHUNK_SIZE
+                    } else 0
+                    list.add(RemoteFile(fid, name, size, mime, sha, versionRoot, number, chunkSize))
                 }
                 files = list
             }
             else -> return MessageParseResult(false, null, RejectReasons.BAD_JSON)
         }
 
+        if (version == 2L && files?.any { it.chunkSize > 0 } != true) {
+            return MessageParseResult(false, null, RejectReasons.SCHEMA_VERSION)
+        }
         // 至少一段非空文字或至少一个文件
         val hasText = !text.isNullOrBlank()
         if (!hasText && (files.isNullOrEmpty())) {
@@ -172,7 +191,10 @@ object MessageJson {
         )
     }
 
-    data class DraftFile(val id: String, val name: String, val size: Long, val mime: String?, val sha256: String?)
+    data class DraftFile(
+        val id: String, val name: String, val size: Long, val mime: String?, val sha256: String?,
+        val versionRoot: String? = null, val versionNumber: Int = 1, val chunkSize: Int = 0,
+    )
 
     data class Draft(
         val id: String,
@@ -185,7 +207,7 @@ object MessageJson {
 
     fun serialize(draft: Draft): ByteArray {
         val root = buildMap<String, JsonElement> {
-            put("version", JsonPrimitive(1))
+            put("version", JsonPrimitive(if (draft.files?.any { it.chunkSize > 0 } == true) 2 else 1))
             put("id", JsonPrimitive(draft.id))
             put("device_id", JsonPrimitive(draft.deviceId))
             put("device_name", JsonPrimitive(draft.deviceName))
@@ -203,6 +225,11 @@ object MessageJson {
                             put("size", JsonPrimitive(f.size))
                             put("mime", f.mime?.let { JsonPrimitive(it) } ?: JsonNull)
                             put("sha256", f.sha256?.let { JsonPrimitive(it) } ?: JsonNull)
+                            if (f.chunkSize > 0) put("chunk_size", JsonPrimitive(f.chunkSize))
+                            if (f.versionRoot != null) {
+                                put("version_root", JsonPrimitive(f.versionRoot))
+                                put("version_number", JsonPrimitive(f.versionNumber))
+                            }
                         }.let { JsonObject(it) }
                     })
                 },

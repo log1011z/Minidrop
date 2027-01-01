@@ -80,7 +80,9 @@ class MiniDropApp : Application() {
         recovery = StartupRecovery(this, db)
 
         pump = UploadPump(db, ::davFactory) { settingsSnapshot.maxFileBytes }
-        sync = SyncCoordinator(db, ::davFactory) { settingsSnapshot.maxFileBytes }
+        sync = SyncCoordinator(db, ::davFactory, removePartial = { DownloadService.partialFile(this, it).delete() }) {
+            settingsSnapshot.maxFileBytes
+        }
         maintenance = MaintenanceService(db, ::davFactory, { settingsSnapshot.maxFileBytes }, sync)
         delete = DeleteService(db, ::davFactory, { settingsSnapshot.deviceId }, sync)
         download = DownloadService(this, db, ::davFactory) { settingsSnapshot.downloadTreeUri }
@@ -125,6 +127,7 @@ class MiniDropApp : Application() {
             account = snapshot.account,
             passwordProvider = { password },
             gate = requestGate,
+            useSystemProxy = snapshot.useSystemProxy,
         )
     }
 

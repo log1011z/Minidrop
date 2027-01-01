@@ -41,6 +41,7 @@ public static class RejectReasons
     public const string BadCreatedAt = "BAD_CREATED_AT";
     public const string TextTooLong = "TEXT_TOO_LONG";
     public const string TooManyFiles = "TOO_MANY_FILES";
+    public const string BadFileVersion = "BAD_FILE_VERSION";
     public const string BadFileId = "BAD_FILE_ID";
     public const string DupFileId = "DUP_FILE_ID";
     public const string BadFileName = "BAD_FILE_NAME";
@@ -57,5 +58,6 @@ public static class Limits
     public const int MaxFiles = 50;
     public const int MaxNameBytes = 200;
     public const int MaxMimeChars = 127;
+    public const int ChunkSize = 8 * 1024 * 1024;
     public const long DefaultMaxFileBytes = 500L * 1024 * 1024;
 }

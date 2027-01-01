@@ -316,7 +316,85 @@ internal static class Program
         app.ApplyTheme("Light");
         Layout();
         Check(vm.Timeline.Count == 200 && tabs.SelectedIndex == 0 && vm.InputText.StartsWith("这是"), "Reset must restore all messages and keep draft");
+        using (var keys = new HwndSource(new HwndSourceParameters("MiniDrop batch") { WindowStyle = 0 }))
+        {
+            void ClickCard(int index)
+            {
+                var item = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(index);
+                item.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                    { RoutedEvent = Mouse.PreviewMouseDownEvent });
+            }
+            void KeyPress(Key key) => list.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, keys, Environment.TickCount, key)
+                { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+            list.UnselectAll();
+            scroll.ScrollToTop();
+            Layout();
+            modifiers = ModifierKeys.Control;
+            ClickCard(1);
+            Check(list.SelectedItems.Count == 1 && list.SelectionMode == SelectionMode.Multiple, "Ctrl+click must enter multi-select");
+            modifiers = ModifierKeys.Shift;
+            ClickCard(3);
+            Check(list.SelectedItems.Count == 3 && list.SelectedItems.Cast<MessageViewModel>().Any(m => m.Id == note.Id),
+                $"Shift+click must include the range, got {list.SelectedItems.Count} selected");
+            var summary = (TextBlock)window.FindName("SelectionSummary");
+            Check(summary.Text.Contains("3 条") && summary.Text.Contains("2 个附件"), "Multi-select must report visible file totals");
+            Capture("selection.png", 560, 740);
+            app.ApplyTheme("Dark");
+            Capture("selection-narrow.png", 400, 680);
+            app.ApplyTheme("Light");
+            var remove = ConfirmationWindow.ForDeletion(list.SelectedItems.Cast<MessageViewModel>().ToArray(), 1);
+            var removePage = (FrameworkElement)remove.Content;
+            removePage.Measure(new Size(392, double.PositiveInfinity));
+            Capture("selection-delete.png", 392, (int)Math.Ceiling(removePage.DesiredSize.Height), removePage);
+            remove.Close();
+            modifiers = ModifierKeys.Control;
+            KeyPress(Key.D);
+            Check(vm.Timeline.Skip(1).Take(3).All(m => m.IsFavorite) && list.SelectionMode == SelectionMode.Single,
+                "Bulk favorite must include every selected card and leave multi-select");
+            ((Button)window.FindName("SelectModeButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            KeyPress(Key.A);
+            Check(list.SelectedItems.Count == vm.Timeline.Count, "Ctrl+A must select the loaded timeline");
+            modifiers = ModifierKeys.None;
+            KeyPress(Key.Escape);
+            Check(list.SelectedItems.Count == 0 && list.SelectionMode == SelectionMode.Single && vm.InputText.StartsWith("这是"),
+                "Escape must restore the composer and the unsent draft");
+        }
         vm.InputText = "";
+        var startupLink = Path.Combine(tempDir, "login", "MiniDrop.lnk");
+        var saved = new MiniDrop.Windows.Infrastructure.AppSettings { Account = "desktop@example.com", DownloadDir = tempDir };
+        SettingsViewModel TestOptions() => new(() => saved.Copy(), s => saved = s, () => "placeholder", startupLink);
+        var prefs = TestOptions();
+        Check(!prefs.StartWithWindows && !prefs.UseSystemProxy, "Startup and proxy must default to off");
+        prefs.StartWithWindows = prefs.UseSystemProxy = true;
+        Check(!File.Exists(startupLink) && prefs.SaveAsync("", window).GetAwaiter().GetResult().Ok, "Only Save should enable startup");
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+        dynamic link = shell.CreateShortcut(startupLink);
+        prefs = TestOptions();
+        Check(prefs.StartWithWindows && prefs.UseSystemProxy && (string)link.Arguments == "--background" &&
+            string.Equals((string)link.TargetPath, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase),
+            "Saved startup must run this executable in the background");
+        prefs.StartWithWindows = prefs.UseSystemProxy = false;
+        Check(prefs.SaveAsync("", window).GetAwaiter().GetResult().Ok && !File.Exists(startupLink) && !saved.UseSystemProxy,
+            "Disabling startup removes only the test startupLink");
+        var lan = new LanWindow([new LanAdapter("测试热点", System.Net.IPAddress.Loopback)]);
+        var lanPage = (FrameworkElement)lan.Content;
+        var url = ((TextBlock)lan.FindName("Address")).Text;
+        Check(url.StartsWith("http://127.0.0.1:") && ((Image)lan.FindName("Code")).Source != null, "LAN must display a QR code for the bound endpoint");
+        Capture("lan.png", 546, 550, lanPage);
+        var demoPath = Path.Combine(tempDir, "项目资料与讨论纪要.docx");
+        File.WriteAllBytes(demoPath, new byte[640 * 1024]);
+        lan.AddFiles([demoPath, demoPath]);
+        Check(((ItemsControl)lan.FindName("Shared")).Items.Count == 1, "LAN must skip duplicate paths");
+        app.ApplyTheme("Dark");
+        Layout();
+        lanPage.InvalidateMeasure();
+        Capture("lan-dark.png", 546, 550, lanPage);
+        lan.Close();
+        app.ApplyTheme("Light");
+        var offline = new LanWindow([]);
+        Check(!((Button)offline.FindName("PickFiles")).IsEnabled, "Offline LAN should disable sharing");
+        Capture("lan-offline.png", 470, 456, (FrameworkElement)offline.Content);
+        offline.Close();
         var settingsVm = new SettingsViewModel(() => new MiniDrop.Windows.Infrastructure.AppSettings
         {
             DeviceName = "我的电脑", DownloadDir = @"D:\Downloads\MiniDrop", Account = "desktop@example.com", Theme = "Light",
@@ -396,12 +474,28 @@ internal static class Program
         Check(previewBitmap is { IsFrozen: true, PixelWidth: 2 }, "Local screenshot must decode into a reusable thumbnail");
         Check(MiniDrop.Windows.Infrastructure.ImagePreview.Load(Path.Combine(tempDir, "missing.png"), 512) is null,
             "Missing images must return a preview fallback");
-        var imageVm = new FileItemViewModel { Name = "截图.png", FileId = "preview-test", Thumbnail = previewBitmap, IsImage = true, ActionText = "预览" };
+        var imageVm = new FileItemViewModel
+        {
+            Name = "截图.png", FileId = "preview-test", IsImage = true,
+            ActionText = "下载图片", SizeText = "1.3 MB", StateText = "云端"
+        };
         var previewMessage = new MessageViewModel { Id = "preview-card", DeviceName = "我的电脑", HasText = true, Text = "图片支持点击放大预览" };
         previewMessage.Files.Add(imageVm);
         vm.Timeline.Add(previewMessage);
+        Capture("desktop-remote-image.png", 400, 680);
+        var imageTarget = Descendants(list).OfType<Button>().Single(b => b.Name == "ImageTarget" && b.DataContext == imageVm);
+        Check(imageTarget.Visibility == Visibility.Collapsed &&
+              Descendants(list).OfType<Button>().Any(b => b.DataContext == imageVm && Equals(b.Content, "下载图片") && b.ActualWidth > 0),
+            "Remote images must offer a download action without an empty thumbnail area");
+        imageVm.IsLocal = true;
+        imageVm.Thumbnail = previewBitmap;
+        imageVm.PreviewLabel = "";
+        imageVm.ActionText = "预览";
+        imageVm.StateText = "已下载";
         Capture("desktop-image-preview.png", 560, 740);
         Capture("desktop-image-preview-narrow.png", 400, 680);
+        Check(imageTarget.Visibility == Visibility.Visible && imageTarget.ActualHeight > 0,
+            "Downloading an image must reveal its preview in the existing card");
         vm.Timeline.Clear();
         using (var input = File.OpenRead(screenshotPath))
         {
@@ -532,11 +626,16 @@ internal static class Program
         }
         ExampleFile("设计方案.pdf", 1340000, FileStates.Remote);
         ExampleFile("进度表.xlsx", 86400, FileStates.Remote);
+        filesCard.Files[0].VersionLabel = "v3";
         Example(9, "设计参考\nhttps://example.com/design", true).IsFavorite = true;
         Example(43, "明早 9 点在展厅碰面，记得带相机和充电器。");
         scroll.ScrollToTop();
         Layout();
         Capture("minidrop.png", 560, 740);
+        var overlay = (Border)window.FindName("DropOverlay");
+        overlay.Visibility = Visibility.Visible;
+        Capture("desktop-drop.png", 400, 440);
+        overlay.Visibility = Visibility.Collapsed;
         vm.SyncIssue = new(ErrorCodes.Auth, false);
         Capture("sync-auth.png", 400, 600);
         var syncNotice = (Border)window.FindName("SyncNotice");
@@ -553,6 +652,9 @@ internal static class Program
         Button CurrentFileTarget() => Descendants(list).OfType<Button>().Single(button =>
             button.Name == "FileTarget" && ReferenceEquals(button.DataContext, filesCard.Files[0]));
         var fileTarget = CurrentFileTarget();
+        var dividers = Descendants(list).OfType<Border>().Where(border => border.Name == "FileSeparator").ToList();
+        Check(dividers.Count == 2 && dividers[0].Visibility == Visibility.Collapsed && dividers[1].ActualHeight > 0,
+            "File groups need one divider between two attachments");
         Check(fileTarget.ActualWidth > 180 && fileTarget.ActualHeight >= 38 &&
               fileTarget.Command == filesCard.Files[0].ActionCommand,
             "Clicks on the icon or filename must use the primary file action");
@@ -623,6 +725,100 @@ internal static class Program
         Check(!missingSource.SourceUnavailable && missingSource.ActionText == "下载并打开", "Published copies should remain downloadable");
         Console.WriteLine($"UI checks passed: pixel offsets, virtualization ({realized} cards), refresh state, reading anchor, long text, normal/narrow/empty layouts.");
         Console.WriteLine(artifactDir);
+        var origin = Guid.NewGuid().ToString();
+        var selectedId = Guid.NewGuid().ToString();
+        var editPath = Path.Combine(tempDir, "毕业论文.docx");
+        File.WriteAllBytes(editPath, new byte[2726298]);
+        var notes = new[] { "论文初稿", "修订摘要和目录", "补充实验数据" };
+        for (var n = 1; n <= 3; n++)
+        {
+            var at = now.AddHours((n - 3) * 25 - 1);
+            var mid = Ulid.NewAt(at.ToUnixTimeMilliseconds());
+            var fid = n == 1 ? origin : n == 3 ? selectedId : Guid.NewGuid().ToString();
+            new MessageDao(db).Insert(null, new MessageRow(mid, UlidClock.MonthOf(mid), options.DeviceId.ToString(),
+                n == 2 ? "我的手机" : "我的电脑", at.ToString("O"), notes[n - 1], Direction.In, JobDao.Now()));
+            new FileDao(db).Insert(null, new FileRow(fid, mid, 0, "毕业论文.docx", (15 + 3 * n) * 104858,
+                null, null, Direction.In, null, null, n == 3 ? editPath : null,
+                n == 3 ? FileStates.Cached : FileStates.Remote, null, n == 1 ? null : origin, n));
+        }
+        vm.Filter = TimelineFilter.Files;
+        vm.InputText = "";
+        vm.SyncIssue = null;
+        vm.ClearAttachmentsCommand.Execute(null);
+        scroll.ScrollToTop();
+        Capture("versions-folded.png", 560, 740);
+        Capture("versions-folded-narrow.png", 400, 680);
+        var visibleRevision = vm.Timeline.SelectMany(m => m.Files).Single(f => f.Name == "毕业论文.docx");
+        Check(visibleRevision.FileId == selectedId && visibleRevision.VersionLabel == "v3" &&
+              Descendants(list).OfType<Button>().Any(b => b.Name == "VersionButton" && b.DataContext == visibleRevision && b.ActualWidth > 0),
+            "The timeline must show one latest attachment with a working version button");
+        vm.SearchText = notes[0];
+        var oldId = vm.Timeline.Single().Id;
+        var context = vm.ShowContext(oldId);
+        Check(context >= 0 && vm.Timeline[context].Files.Single().FileId == origin,
+            "Jumping from search must reveal the requested old version");
+        vm.Filter = TimelineFilter.Files;
+        var versions = new FileVersionsWindow(vm, selectedId);
+        var page = (FrameworkElement)versions.Content;
+        void CaptureVersions(string file, int width = 536)
+        {
+            page.UpdateLayout();
+            page.InvalidateMeasure();
+            page.Measure(new Size(width, 720));
+            Capture(file + ".png", width, (int)Math.Ceiling(page.DesiredSize.Height), page);
+        }
+        void ClickVersionButton(string name) =>
+            ((Button)versions.FindName(name)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        CaptureVersions("versions");
+        var restores = Descendants(page).OfType<Button>().Where(b => b.Content?.ToString() == "恢复" && b.Visibility == Visibility.Visible).ToList();
+        Check(restores.Count == 2, "Only older versions offer restore");
+        restores[0].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        CaptureVersions("versions-restore");
+        Check(((TextBlock)versions.FindName("EditTitle")).Text.Contains("v2 恢复为 v4"), "Restore must append after v3");
+        Descendants(page).OfType<Button>().First(b => b.Content?.ToString() == "取消").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        ClickVersionButton("ReturnButton");
+        ((TextBox)versions.FindName("Note")).Text = "补充结论和参考文献";
+        CaptureVersions("versions-edit");
+        app.ApplyTheme("Dark");
+        CaptureVersions("versions-dark", 400);
+        vm.InputText = "保留投递箱里的草稿";
+        ClickVersionButton("Confirm");
+        CaptureVersions("versions-queued");
+        var newest = vm.Versions(origin).First();
+        Check(newest is { File.VersionNumber: 4, Note: "补充结论和参考文献", JobState: "queued" }
+              && newest.File.SourcePath == editPath && vm.InputText == "保留投递箱里的草稿",
+            "Returning an edit must use its own attachment and note without changing the composer");
+        Check(vm.Timeline.SelectMany(m => m.Files).Count(f => f.Name == "毕业论文.docx") == 2,
+            "A queued update must remain alongside the published revision");
+        new JobDao(db).Delete(newest.File.MessageId);
+        vm.ReloadFromDb();
+        Check(vm.Timeline.SelectMany(m => m.Files).Single(f => f.Name == "毕业论文.docx").FileId == newest.File.FileId,
+            "Publishing a new version must hide the old card");
+        versions.Close();
+        app.ApplyTheme("Light");
+
+        var mixed = vm.Timeline.Single(m => m.Files.Count == 2);
+        var originalFiles = mixed.Files.Select(f => f.FileId).ToArray();
+        var updateId = Ulid.New();
+        new MessageDao(db).Insert(null, new MessageRow(updateId, UlidClock.MonthOf(updateId), options.DeviceId.ToString(),
+            "我的电脑", JobDao.Now(), null, Direction.In, JobDao.Now()));
+        new FileDao(db).Insert(null, new FileRow(Guid.NewGuid().ToString(), updateId, 0, "项目资料.pdf", 50000,
+            null, null, Direction.In, null, null, null, FileStates.Remote, VersionRoot: originalFiles[0], VersionNumber: 2));
+        vm.ReloadFromDb();
+        Check(mixed.Files.Single().FileId == originalFiles[1] && !mixed.CanCopyAll && !mixed.HasMultipleDownloads,
+            "Only the superseded attachment should disappear in a mixed card");
+        var confirmation = ConfirmationWindow.ForDeletion(mixed, localOnly: false);
+        Check(((TextBlock)confirmation.FindName("Description")).Text.Contains("1 个已折叠"),
+            "Deletion must disclose hidden attachments");
+        new MessageDao(db).Delete(null, updateId);
+        vm.ReloadFromDb();
+        Check(mixed.Files.Select(f => f.FileId).SequenceEqual(originalFiles) && mixed.CanCopyAll,
+            "Removing a revision must restore the original file order and batch actions");
+        Console.WriteLine("Version history checks passed: folding, mixed cards, restore confirmation, edited copy, note and draft isolation.");
+        var hidden = false;
+        window.Closing += (_, args) => hidden = args.Cancel && !window.IsVisible;
+        window.Close();
+        Check(hidden && app.MainWindow == window, "Closing the main window must keep it available from the tray");
         ReliabilityChecks.Run();
         app.Shutdown();
         db.Dispose();

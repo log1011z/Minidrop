@@ -100,19 +100,21 @@ public sealed class MessageDao(Database db)
         return cmd.ExecuteNonQuery() == 1;
     }
 
-    public void SetFavorite(string id, bool favorite)
+    public void SetFavorite(string id, bool favorite) => SetFavorites([id], favorite);
+
+    public void SetFavorites(IEnumerable<string> ids, bool favorite)
     {
         using var connection = db.OpenConnection();
         using var cmd = connection.Cmd(null, favorite
-            ? "INSERT OR IGNORE INTO favorites(message_id) SELECT id FROM messages WHERE id = $id"
-            : "DELETE FROM favorites WHERE message_id = $id");
-        cmd.Set("$id", id);
+            ? "INSERT OR IGNORE INTO favorites(message_id) SELECT id FROM messages WHERE id IN (SELECT value FROM json_each($ids))"
+            : "DELETE FROM favorites WHERE message_id IN (SELECT value FROM json_each($ids))");
+        cmd.Set("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
         cmd.ExecuteNonQuery();
     }
 
     /// <summary>先在本地全库匹配，再对结果分页。搜索词按字面匹配，保留文件名中的 % 和 _。</summary>
     public IReadOnlyList<TimelineRow> TimelinePage(int limit, int offset,
-        TimelineFilter filter = TimelineFilter.All, string query = "")
+        TimelineFilter filter = TimelineFilter.All, string query = "", string contextId = "")
     {
         using var connection = db.OpenConnection();
         if (filter == TimelineFilter.Images)
@@ -121,7 +123,10 @@ public sealed class MessageDao(Database db)
         {
             TimelineFilter.Text => "m.text IS NOT NULL AND length(trim(m.text)) > 0",
             TimelineFilter.Files => "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id)",
-            TimelineFilter.Images => "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND is_image(f.name, f.mime))",
+            TimelineFilter.Images => """
+                EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND is_image(f.name, f.mime)
+                        AND (h.ids IS NULL OR instr(',' || h.ids || ',', ',' || f.file_id || ',') = 0))
+                """,
             TimelineFilter.Favorites => "fav.message_id IS NOT NULL",
             TimelineFilter.Pending => "j.message_id IS NOT NULL",
             _ => "1",
@@ -131,18 +136,38 @@ public sealed class MessageDao(Database db)
                  AND (instr(lower(m.text), $query) OR instr(lower(m.device_name), $query)
                       OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND instr(lower(f.name), $query)))
                 """;
+        // 只折叠有已发布新版的附件。先折叠再分页，混合投递保留其他附件。
         var sql = $"""
+            WITH latest AS (
+                SELECT r.version_root AS root, (
+                    SELECT v.file_id FROM files v
+                    WHERE v.version_root = r.version_root
+                      AND NOT EXISTS (SELECT 1 FROM upload_jobs q WHERE q.message_id = v.message_id)
+                    ORDER BY v.version_number DESC, v.message_id DESC, v.file_id DESC LIMIT 1
+                ) AS newest
+                FROM files r WHERE r.version_root IS NOT NULL AND $fold = 1
+                GROUP BY r.version_root
+            ), folded AS (
+                SELECT f.message_id, group_concat(f.file_id) AS ids, count(*) AS n
+                FROM latest JOIN files f ON f.file_id = latest.root OR f.version_root = latest.root
+                WHERE f.file_id <> latest.newest
+                GROUP BY f.message_id
+            )
             SELECT m.id, m.remote_month, m.device_id, m.device_name, m.created_at, m.text, m.direction, m.received_at,
                    j.state, j.attempts, j.next_attempt_at, j.bytes_done, j.bytes_total, j.error_code, j.error_message, j.enqueued_at, j.updated_at,
-                   fav.message_id IS NOT NULL
+                   fav.message_id IS NOT NULL, h.ids
             FROM messages m
             LEFT JOIN upload_jobs j ON j.message_id = m.id
             LEFT JOIN favorites fav ON fav.message_id = m.id
-            WHERE {condition}
+            LEFT JOIN folded h ON h.message_id = m.id AND j.message_id IS NULL AND m.id <> $contextId
+            WHERE (h.ids IS NULL OR h.n < (SELECT count(*) FROM files WHERE message_id = m.id))
+              AND {condition}
             ORDER BY m.created_at DESC, m.id DESC
             LIMIT $limit OFFSET $offset
             """;
         using var cmd = connection.Cmd(null, sql);
+        cmd.Set("$fold", string.IsNullOrWhiteSpace(query) && filter is not (TimelineFilter.Favorites or TimelineFilter.Pending));
+        cmd.Set("$contextId", contextId);
         if (!string.IsNullOrWhiteSpace(query))
             cmd.Set("$query", query.Trim().ToLowerInvariant());
         cmd.Set("$limit", limit);
@@ -155,7 +180,7 @@ public sealed class MessageDao(Database db)
             JobRow? job = r.IsDBNull(8) ? null : new JobRow(
                 m.Id, StateStrings.ToJobState(r.GetString(8)), r.GetInt32(9), r.Int64OrNull(10),
                 r.GetInt64(11), r.GetInt64(12), r.Str(13), r.Str(14), r.GetString(15), r.GetString(16));
-            list.Add(new TimelineRow(m, job, r.GetBoolean(17)));
+            list.Add(new TimelineRow(m, job, r.GetBoolean(17), r.Str(18)?.Split(',').ToHashSet()));
         }
         return list;
     }
@@ -218,8 +243,8 @@ public sealed class FileDao(Database db)
         using var connection = tx is null ? db.OpenConnection() : null;
         using var cmd = (tx?.Connection ?? connection!).Cmd(tx,
             """
-            INSERT OR REPLACE INTO files(file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state, cache_modified_at)
-            VALUES($fid, $mid, $idx, $name, $size, $mime, $sha, $direction, $source_path, $source_modified_at, $cache_path, $state, $cache_modified_at)
+            INSERT OR REPLACE INTO files(file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state, cache_modified_at, version_root, version_number, chunk_size, uploaded_bytes)
+            VALUES($fid, $mid, $idx, $name, $size, $mime, $sha, $direction, $source_path, $source_modified_at, $cache_path, $state, $cache_modified_at, $version_root, $version_number, $chunk_size, $uploaded_bytes)
             """);
         Bind(cmd, f);
         cmd.ExecuteNonQuery();
@@ -232,6 +257,26 @@ public sealed class FileDao(Database db)
         cmd.Set("$fid", fileId);
         using var r = cmd.ExecuteReader();
         return r.Read() ? Read(r) : null;
+    }
+
+    public IReadOnlyList<FileVersionRow> Versions(string fileId, SqliteTransaction? tx = null)
+    {
+        using var connection = tx is null ? db.OpenConnection() : null;
+        using var cmd = (tx?.Connection ?? connection!).Cmd(tx, $"""
+            SELECT {Columns}, m.device_name, m.created_at, m.text, j.state
+            FROM files src JOIN files f ON f.file_id = COALESCE(src.version_root, src.file_id)
+                                       OR f.version_root = COALESCE(src.version_root, src.file_id)
+            JOIN messages m ON m.id = f.message_id
+            LEFT JOIN upload_jobs j ON j.message_id = m.id
+            WHERE src.file_id = $fid
+            ORDER BY f.version_number DESC, f.message_id DESC, f.file_id DESC
+            """);
+        cmd.Set("$fid", fileId);
+        using var r = cmd.ExecuteReader();
+        var result = new List<FileVersionRow>();
+        while (r.Read())
+            result.Add(new(Read(r), r.GetString(17), r.GetString(18), r.Str(19), r.Str(20)));
+        return result;
     }
 
     public IReadOnlyList<FileRow> GetByMessage(string messageId)
@@ -276,10 +321,19 @@ public sealed class FileDao(Database db)
         cmd.ExecuteNonQuery();
     }
 
+    public void SaveCheckpoint(string fileId, long bytes)
+    {
+        using var connection = db.OpenConnection();
+        using var cmd = connection.Cmd(null, "UPDATE files SET uploaded_bytes = $bytes WHERE file_id = $fid");
+        cmd.Set("$bytes", bytes);
+        cmd.Set("$fid", fileId);
+        cmd.ExecuteNonQuery();
+    }
+
     public void SetUploaded(string fileId, string sha256)
     {
         using var connection = db.OpenConnection();
-        using var cmd = connection.Cmd(null, "UPDATE files SET state = 'uploaded', sha256 = $sha WHERE file_id = $fid");
+        using var cmd = connection.Cmd(null, "UPDATE files SET state = 'uploaded', sha256 = $sha, uploaded_bytes = size WHERE file_id = $fid");
         cmd.Set("$sha", sha256);
         cmd.Set("$fid", fileId);
         cmd.ExecuteNonQuery();
@@ -305,13 +359,14 @@ public sealed class FileDao(Database db)
         cmd.ExecuteNonQuery();
     }
 
-    private const string SelectSql =
-        "SELECT file_id, message_id, idx, name, size, mime, sha256, direction, source_path, source_modified_at, cache_path, state, cache_modified_at FROM files";
+    private const string Columns =
+        "f.file_id, f.message_id, f.idx, f.name, f.size, f.mime, f.sha256, f.direction, f.source_path, f.source_modified_at, f.cache_path, f.state, f.cache_modified_at, f.version_root, f.version_number, f.chunk_size, f.uploaded_bytes";
+    private const string SelectSql = "SELECT " + Columns + " FROM files f";
 
     private static FileRow Read(SqliteDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetInt32(2), r.GetString(3), r.GetInt64(4),
         r.Str(5), r.Str(6), StateStrings.ToDirection(r.GetString(7)), r.Str(8),
-        r.Int64OrNull(9), r.Str(10), r.GetString(11), r.Int64OrNull(12));
+        r.Int64OrNull(9), r.Str(10), r.GetString(11), r.Int64OrNull(12), r.Str(13), r.GetInt32(14), r.GetInt32(15), r.GetInt64(16));
 
     private static void Bind(SqliteCommand cmd, FileRow f)
     {
@@ -327,6 +382,10 @@ public sealed class FileDao(Database db)
         cmd.Set("$source_modified_at", f.SourceModifiedAt);
         cmd.Set("$cache_path", f.CachePath);
         cmd.Set("$cache_modified_at", f.CacheModifiedAt);
+        cmd.Set("$version_root", f.VersionRoot);
+        cmd.Set("$version_number", f.VersionNumber);
+        cmd.Set("$chunk_size", f.ChunkSize);
+        cmd.Set("$uploaded_bytes", f.UploadedBytes);
         cmd.Set("$state", f.State);
     }
 }

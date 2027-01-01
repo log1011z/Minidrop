@@ -1,0 +1,83 @@
+<Window x:Class="MiniDrop.Windows.Views.LanWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="局域网直传" Width="546" Height="550" MinWidth="470" MinHeight="400"
+        WindowStartupLocation="CenterOwner" WindowStyle="None" ResizeMode="CanResize"
+        UseLayoutRounding="True" FontFamily="{StaticResource AppFont}" FontSize="14"
+        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+        Foreground="{DynamicResource TextFillColorPrimaryBrush}" AllowDrop="True" Drop="Files_Drop">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="36" ResizeBorderThickness="5" GlassFrameThickness="0" UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+    <Window.Resources>
+        <DataTemplate x:Key="FileEntry">
+            <DockPanel Margin="0,9,0,0">
+                <Button DockPanel.Dock="Right" Style="{StaticResource TintedButton}" Margin="8,0,0,0"
+                        Content="{Binding Action}" Click="FileAction_Click" />
+                <TextBlock Text="&#xE8A5;" Style="{StaticResource Glyph}" Margin="2,0,11,0" />
+                <StackPanel>
+                    <TextBlock Text="{Binding File.Name}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" FontSize="13" />
+                    <TextBlock Text="{Binding Size}" Style="{StaticResource Secondary}" />
+                </StackPanel>
+            </DockPanel>
+        </DataTemplate>
+    </Window.Resources>
+    <Border Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+    <DockPanel Background="{StaticResource WindowTint}">
+        <DockPanel DockPanel.Dock="Top" Height="42">
+            <Button DockPanel.Dock="Right" Style="{StaticResource CloseCaptionButton}" IsCancel="True" Click="Close_Click" ToolTip="停止直传并关闭" />
+            <TextBlock Text="&#xE772;" Style="{StaticResource Glyph}" Margin="20,0,10,0" Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+            <TextBlock Text="MiniDrop" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </DockPanel>
+        <DockPanel DockPanel.Dock="Bottom" Margin="21,10,21,16">
+            <Button DockPanel.Dock="Right" Click="Close_Click" Content="结束直传" Style="{StaticResource ActionButton}" Margin="12,0,0,0" />
+            <TextBlock x:Name="Status" Text="等待连接" TextTrimming="CharacterEllipsis" Style="{StaticResource Secondary}" />
+        </DockPanel>
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="20,4,20,0">
+                <DockPanel Margin="0,0,0,12">
+                    <Button DockPanel.Dock="Right" Click="Refresh_Click" Content="&#xE72C;" ToolTip="重新获取网络地址" Style="{StaticResource IconButton}" />
+                    <ComboBox x:Name="Network" DockPanel.Dock="Right" MaxWidth="235" Margin="0,0,4,0" VerticalAlignment="Center"
+                              SelectionChanged="Network_Changed" AutomationProperties.Name="直传网络" />
+                    <TextBlock Text="局域网直传" FontWeight="Bold" FontSize="24" />
+                </DockPanel>
+                <Border Style="{StaticResource Surface}" Padding="14,12">
+                    <DockPanel>
+                        <Border x:Name="QrBox" Width="146" Height="146" Background="White" CornerRadius="12" Margin="0,0,14,0">
+                            <Image x:Name="Code" RenderOptions.BitmapScalingMode="NearestNeighbor" AutomationProperties.Name="直传二维码" />
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="ConnectTitle" FontSize="16" FontWeight="SemiBold" Text="扫码或在浏览器打开" />
+                            <TextBlock x:Name="ConnectHint" Style="{StaticResource Secondary}" Text="两台设备需在同一可互访的网络" Margin="0,4,0,6" TextWrapping="Wrap" />
+                            <TextBlock x:Name="Address" TextWrapping="Wrap" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+                            <Button x:Name="CopyLink" Click="Copy_Click" Content="复制临时地址" HorizontalAlignment="Left" Style="{StaticResource TintedButton}" Margin="0,9,0,0" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <TextBlock Margin="3,9,3,1" Style="{StaticResource Secondary}" TextWrapping="Wrap"
+                           Text="仅在可信网络使用，关闭窗口后地址失效。校园网若隔离设备，请改连同一个手机热点。" />
+                <Border Style="{StaticResource Surface}" Padding="16,13" Margin="0,12,0,0">
+                    <StackPanel>
+                        <DockPanel>
+                            <Button x:Name="PickFiles" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Content="添加文件" Click="Pick_Click" />
+                            <TextBlock x:Name="SendHeading" Text="共享给对方" VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold" />
+                        </DockPanel>
+                        <TextBlock x:Name="SendHint" Text="也可拖入文件。对方刷新网页即可下载。" Style="{StaticResource Secondary}" Margin="0,5,0,2" />
+                        <ItemsControl x:Name="Shared" ItemTemplate="{StaticResource FileEntry}" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Surface}" Padding="16,13" Margin="0,12,0,0">
+                    <StackPanel>
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Style="{StaticResource TintedButton}" Content="打开下载目录" Click="Folder_Click" />
+                            <TextBlock x:Name="InboxHeading" Text="本次接收" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="16" />
+                        </DockPanel>
+                        <TextBlock x:Name="ReceiveHint" Text="对方发送的文件会直接保存到下载目录。" Style="{StaticResource Secondary}" Margin="0,5,0,2" />
+                        <ItemsControl x:Name="Inbox" ItemTemplate="{StaticResource FileEntry}" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+    </Border>
+</Window>

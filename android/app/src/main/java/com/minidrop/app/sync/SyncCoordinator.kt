@@ -55,6 +55,7 @@ class SyncCoordinator(
     private val db: MiniDropDatabase,
     private val dav: () -> WebDavClient,
     val mutex: Mutex = Mutex(),
+    private val removePartial: (String) -> Unit = {},
     private val maxFileBytes: () -> Long,
 ) {
     companion object {
@@ -279,8 +280,8 @@ class SyncCoordinator(
         if (!parsed.ok || parsed.message == null) return false
 
         var allDeleted = true
-        for (f in parsed.message.files) {
-            val del = client.delete(RemotePaths.filePath(f.id))
+        for (f in parsed.message.files) for (path in RemotePaths.fileParts(f.id, f.size, f.chunkSize)) {
+            val del = client.delete(path)
             if (!del.ok) allDeleted = false
         }
         if (!allDeleted) return false
@@ -292,6 +293,7 @@ class SyncCoordinator(
         val files = fileDao.getByMessage(id)
         messageDao.delete(id)
         for (f in files) {
+            removePartial(f.fileId)
             f.cachePath?.let { p ->
                 try { java.io.File(p).delete() } catch (_: Exception) {}
             }
@@ -357,6 +359,7 @@ class SyncCoordinator(
                         size = f.size, mime = f.mime, sha256 = f.sha256,
                         direction = "in", sourcePath = null, sourceModifiedAt = null,
                         cachePath = null, state = FileStates.REMOTE,
+                        versionRoot = f.versionRoot, versionNumber = f.versionNumber, chunkSize = f.chunkSize,
                     ),
                 )
             }

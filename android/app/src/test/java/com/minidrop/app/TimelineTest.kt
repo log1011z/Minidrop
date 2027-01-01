@@ -1,6 +1,14 @@
 package com.minidrop.app
 
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 
 import android.app.Application
 import android.content.Context
@@ -54,6 +62,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -181,13 +190,27 @@ class TimelineTest {
     @Test fun appearanceIsSavedOnlyAsALocalPreference() = runBlocking {
         val original = app.settings.current()
         assertEquals(AppTheme.SYSTEM, original.theme)
+        assertFalse(original.autoSendPhotos)
+        assertFalse(original.useSystemProxy)
         app.settings.save(original.rootUrl, original.account, original.deviceName,
-            original.maxFileBytes, original.notifyOnSend, theme = AppTheme.DARK)
+            original.maxFileBytes, original.notifyOnSend, theme = AppTheme.DARK, useSystemProxy = true, autoSendPhotos = true)
         val updated = app.settings.current()
         assertEquals(AppTheme.DARK, updated.theme)
+        assertTrue(updated.autoSendPhotos)
+        assertTrue(updated.useSystemProxy)
         assertEquals(original.rootUrl, updated.rootUrl)
         assertEquals(original.account, updated.account)
         assertEquals(3L, db.messageDao().count())
+    }
+
+    @Test fun proxyIsOptInForWebDav() {
+        fun client(useSystemProxy: Boolean): OkHttpClient {
+            val dav = WebDavClient("https://example.invalid/", "test", { "" }, useSystemProxy = useSystemProxy)
+            return WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.get(dav) as OkHttpClient
+        }
+        assertSame(java.net.Proxy.NO_PROXY, client(false).proxy)
+        assertNull(client(true).proxy)
+        assertSame(java.net.ProxySelector.getDefault(), client(true).proxySelector)
     }
 
     private fun fakeDav(code: Int, body: ByteArray) = fakeDav { _, _ -> code to body }
@@ -383,7 +406,7 @@ class TimelineTest {
         assertTrue(requests.none { it.contains(fresh) })
     }
 
-    @Test fun cancelDuringDownloadRemovesPartAndAllowsRetry() = runBlocking {
+    @Test fun cancelDuringDownloadPreservesPartAndCanRetryOnServerIgnoringRange() = runBlocking {
         val data = ByteArray(86400) { it.toByte() }
         val dav = fakeDav(200, data)
         val service = DownloadService(app, db, { dav })
@@ -394,9 +417,12 @@ class TimelineTest {
         request.join()
         assertTrue(request.isCancelled)
         assertEquals(FileStates.REMOTE, db.fileDao().getById("b")!!.state)
-        assertFalse(File(app.filesDir, "downloads/b.part").exists())
+        val part = DownloadService.partialFile(app, "b")
+        assertTrue(part.length() in 1L until data.size.toLong())
         val progress = mutableListOf<Int>()
         val result = service.download("b") { progress.add(it) } as DownloadService.Result.Ok
+        assertTrue(progress.first() in 1..99)
+        assertFalse(part.exists())
         assertEquals(100, progress.last())
         assertEquals(FileStates.CACHED, db.fileDao().getById("b")!!.state)
         assertArrayEquals(data, File(result.cachePath).readBytes())
@@ -431,6 +457,20 @@ class TimelineTest {
         assertEquals(FileStates.FAILED, db.fileDao().getById("b")!!.state)
     }
 
+    @Test fun versionMigrationKeepsLegacyFilesAndFavorites() = runBlocking {
+        val sqlite = db.openHelper.writableDatabase
+        db.messageDao().addFavorite("03")
+        val old = db.fileDao().getById("a")!!
+        sqlite.execSQL("ALTER TABLE files RENAME TO files_before")
+        sqlite.execSQL("""CREATE TABLE files AS SELECT file_id, message_id, idx, name, size, mime, sha256,
+            direction, source_path, source_modified_at, cache_path, state FROM files_before""")
+        sqlite.execSQL("DROP TABLE files_before")
+        MiniDropDatabase.MIGRATION_2_3.migrate(sqlite)
+        MiniDropDatabase.MIGRATION_3_4.migrate(sqlite)
+        assertEquals(old, db.fileDao().versions("a").single().file)
+        assertEquals(2, db.messageDao().timelineFlow(5, "FAVORITES").first().first { it.id == "03" }.files.size)
+    }
+
     @Test fun favoriteMigrationPreservesExistingMessagesAndFiles() = runBlocking {
         val sqlite = db.openHelper.writableDatabase
         sqlite.execSQL("DROP TABLE favorites")
@@ -462,9 +502,58 @@ class TimelineTest {
         } finally { photo.delete() }
     }
 
+    private fun sampleHistory() = runBlocking {
+        val base = java.util.UUID.randomUUID().toString()
+        val latest = java.util.UUID.randomUUID().toString()
+        listOf("论文初稿", "修订摘要和目录", "补充实验数据").forEachIndexed { i, note ->
+            val time = java.time.Instant.now().minusSeconds((2 - i) * 93600L + 600)
+            val mid = Ulid.newUlid(time.toEpochMilli())
+            val fid = when (i) { 0 -> base; 2 -> latest; else -> java.util.UUID.randomUUID().toString() }
+            db.messageDao().upsert(MessageEntity(mid, UlidClock.monthOf(mid), "desktop",
+                if (i == 1) "我的手机" else "我的电脑", time.toString(), note, "in", "now"))
+            db.fileDao().upsert(FileEntity(fid, mid, 0, "毕业论文.docx", 1900000L + i * 300000, null,
+                null, "in", null, null, null, FileStates.REMOTE, base.takeIf { i > 0 }, i + 1))
+        }
+        db.fileDao().versions(latest)
+    }
+
+    @Test fun foldsBeforePagingAndKeepsOldVersionsReachable() = runBlocking {
+        val (v3, v2, v1) = sampleHistory().map { it.file }
+        val dao = db.messageDao()
+        dao.addFavorite(v1.messageId)
+        val page = dao.timelineFlow(4).first()
+        assertEquals(setOf(v3.messageId, "03", "02", "01"), page.map { it.id }.toSet())
+        assertEquals(3, dao.timelineFlow(5, "FILES").first().size)
+        assertEquals(v1.messageId, dao.timelineFlow(1, query = "论文初稿").first().single().id)
+        assertTrue(dao.timelineFlow(5, "FAVORITES").first().any { it.id == v1.messageId })
+        val context = dao.timelineFlow(10, contextId = v1.messageId).first()
+        assertTrue(context.any { it.id == v1.messageId })
+        assertTrue(context.none { it.id == v2.messageId })
+        dao.delete(v3.messageId)
+        assertTrue(dao.timelineFlow(5).first().any { it.id == v2.messageId })
+        dao.delete(v2.messageId)
+        assertTrue(dao.timelineFlow(5).first().single { it.id == v1.messageId }.favorite)
+    }
+
+    @Test fun foldedImagesDoNotMatchTheImageFilterOrHideSiblingAttachments() = runBlocking {
+        val dao = db.messageDao()
+        val files = db.fileDao()
+        val photo = files.getById("c")!!
+        files.upsert(photo.copy(fileId = "extra", idx = 1, name = "备注.txt"))
+        dao.upsert(dao.getById("03")!!.copy(id = "04"))
+        files.upsert(photo.copy(fileId = "revision", messageId = "04", versionRoot = "c", versionNumber = 2))
+        val original = dao.timelineFlow(5).first().single { it.id == "01" }
+        assertEquals("extra", original.files.single().fileId)
+        assertEquals("04", dao.timelineFlow(5, "IMAGES").first().single().id)
+        assertEquals(2, dao.timelineFlow(5, query = "现场照片").first().single { it.id == "01" }.files.size)
+    }
+
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(shadows = [HostFileProvider::class])
     fun renderTimeline() {
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         val vm = TimelineViewModel(app)
@@ -472,10 +561,16 @@ class TimelineTest {
             vm.input.setTextAndPlaceCursorAtEnd("发到我的手机")
             var settingsOpened = false
             val fontScale = androidx.compose.runtime.mutableFloatStateOf(1f)
+            @Composable
+            fun FontSizePreview(content: @Composable () -> Unit) {
+                // A device font change recreates the UI. Keep separate composition and layout state per size.
+                val scale = fontScale.floatValue
+                rememberSaveableStateHolder().SaveableStateProvider(scale) {
+                    CompositionLocalProvider(LocalDensity provides Density(1f, scale), content = content)
+                }
+            }
             activity.setContent {
-                androidx.compose.runtime.CompositionLocalProvider(
-                    androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, fontScale.floatValue)
-                ) { MiniDropTheme { TimelineScreen({ settingsOpened = true }, vm) } }
+                FontSizePreview { MiniDropTheme { TimelineScreen({ settingsOpened = true }, vm) } }
             }
             val root = activity.findViewById<View>(android.R.id.content)
             val main = shadowOf(Looper.getMainLooper())
@@ -486,13 +581,26 @@ class TimelineTest {
             } while ((!vm.uiState.value.configured || vm.uiState.value.timeline.size != 3) && System.currentTimeMillis() < end)
             assertEquals(3, vm.uiState.value.timeline.size)
 
-            fun capture(name: String, width: Int = 390, height: Int = 844, sampleX: Int = 15, sampleY: Int = 15): Int {
-                main.idleFor(400, TimeUnit.MILLISECONDS)
+            fun advance(ms: Int) {
+                // Give the frame clock individual vsyncs so springs, ripples and popups settle.
+                repeat((ms + 15) / 16) { main.idleFor(16, TimeUnit.MILLISECONDS) }
+            }
+            fun capture(name: String, width: Int = 390, height: Int = 844, sampleX: Int = 15, sampleY: Int = 15,
+                        overlay: View? = null): Int {
+                root.layoutParams = root.layoutParams.apply { this.width = width; this.height = height }
+                advance(400)
                 root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
                 root.layout(0, 0, width, height)
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                root.draw(Canvas(bitmap))
+                val canvas = Canvas(bitmap)
+                root.draw(canvas)
+                overlay?.let {
+                    it.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    it.layout(0, 0, width, height)
+                    it.draw(canvas)
+                }
                 assertNotEquals("Missing content in $name", 0, bitmap.getPixel(width / 2, height / 2))
                 if (name.startsWith("android-share")) assertEquals(0, bitmap.getPixel(15, 15))
                 else assertNotEquals(0, bitmap.getPixel(15, 15))
@@ -511,13 +619,13 @@ class TimelineTest {
             capture("android-large", 320, 700)
             fontScale.floatValue = 1f
             capture("android-narrow", 320, 640)
-            fun tap(x: Float, y: Float) {
+            fun tap(x: Float, y: Float, target: View = root) {
                 val down = SystemClock.uptimeMillis()
                 for (action in intArrayOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
                     val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
-                    root.dispatchTouchEvent(event)
+                    target.dispatchTouchEvent(event)
                     event.recycle()
-                    main.idleFor(32, TimeUnit.MILLISECONDS)
+                    advance(32)
                 }
             }
             fun waitUntil(check: () -> Boolean) {
@@ -528,6 +636,120 @@ class TimelineTest {
                 }
                 assertTrue(check())
             }
+            // Interact with the real card, including its child link and file buttons.
+            fun gesture(start: Float, end: Float, y: Float, snapshot: String? = null) {
+                val down = SystemClock.uptimeMillis()
+                fun send(action: Int, x: Float) {
+                    val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+                    root.dispatchTouchEvent(event)
+                    event.recycle()
+                    main.idleFor(32, TimeUnit.MILLISECONDS)
+                }
+                send(MotionEvent.ACTION_DOWN, start)
+                if (start == end) {
+                    val longPress = android.view.ViewConfiguration.getLongPressTimeout() + 160
+                    repeat(longPress / 16) {
+                        Thread.sleep(16)
+                        main.idleFor(16, TimeUnit.MILLISECONDS)
+                    }
+                } else for (step in 1..8) send(MotionEvent.ACTION_MOVE, start + (end - start) * step / 8f)
+                if (snapshot != null) capture(snapshot)
+                send(MotionEvent.ACTION_UP, end)
+                main.idleFor(500, TimeUnit.MILLISECONDS)
+            }
+            root.layoutParams = root.layoutParams.apply { width = 390; height = 844 }
+            capture("android")
+            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+            val messages = vm.uiState.value.timeline
+            tap(220f, 32f)
+            assertEquals(com.minidrop.app.ui.LanActivity::class.java.name, shadowOf(activity).nextStartedActivity.component?.className)
+            fun copied() = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+            tap(261f, 152f)
+            assertEquals(messages.first().text, copied())
+            gesture(75f, 215f, 383f, "android-swipe-copy")
+            assertEquals(messages[1].text, copied())
+            gesture(190f, 160f, 151f)
+            assertFalse(vm.uiState.value.timeline.first().favorite)
+            gesture(205f, 68f, 151f, "android-swipe-favorite")
+            waitUntil { vm.uiState.value.timeline.first().favorite }
+            gesture(205f, 68f, 151f)
+            waitUntil { !vm.uiState.value.timeline.first().favorite }
+
+            gesture(87f, 87f, 152f)
+            assertFalse("Long press must not open the actions sheet",
+                org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing == true)
+            tap(90f, 445f)
+            capture("android-selection")
+            tap(70f, 802f)
+            assertEquals(messages[0].text + "\n\n" + messages[1].text, copied())
+            assertEquals("发到我的手机", vm.input.text.toString())
+            gesture(88f, 88f, 152f)
+            tap(275f, 32f)
+            capture("android-selection-all")
+            tap(336f, 802f)
+            advance(320)
+            val deletion = requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            assertTrue(deletion.isShowing)
+            capture("android-selection-delete", overlay = deletion.window!!.decorView)
+            (deletion as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
+            advance(300)
+            assertEquals(3, vm.uiState.value.timeline.size)
+            tap(195f, 802f)
+            waitUntil { vm.uiState.value.timeline.count { it.favorite } == 3 }
+            gesture(88f, 88f, 152f)
+            tap(90f, 572f)
+            tap(195f, 802f)
+            waitUntil { vm.uiState.value.timeline.filter { it.favorite }.map { it.id } == listOf("02") }
+            vm.dismissStatus()
+            advance(500)
+            tap(266f, 35f)
+            advance(350)
+            val editorView = ((root as android.view.ViewGroup).getChildAt(0) as android.view.ViewGroup).getChildAt(0)
+            val searchEditor = requireNotNull(editorView.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+            assertTrue(searchEditor.commitText("设计", 1))
+            waitUntil { vm.uiState.value.query == "设计" && vm.uiState.value.timeline.size == 2 }
+            capture("android-search")
+            gesture(87f, 87f, 152f)
+            activity.onBackPressedDispatcher.onBackPressed()
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+            assertEquals("设计", vm.uiState.value.query)
+            tap(350f, 32f)
+            waitUntil { vm.uiState.value.query.isEmpty() && vm.uiState.value.timeline.size == 3 }
+            assertEquals("发到我的手机", vm.input.text.toString())
+            advance(400)
+            tap(343f, 385f)
+            advance(650)
+            val sheet = requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            assertTrue(sheet.isShowing)
+            val menu = sheet.window!!.decorView
+            capture("android-actions", overlay = menu)
+            tap(110f, 636f, menu)
+            advance(250)
+            assertEquals("https://example.com/design", copied())
+            assertFalse(sheet.isShowing)
+            vm.dismissStatus()
+            vm.input.setTextAndPlaceCursorAtEnd("")
+            capture("android-compose-empty")
+            tap(305f, 805f)
+            val photos = shadowOf(activity).nextStartedActivityForResult
+            assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT, photos.intent.action)
+            assertTrue(photos.intent.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
+            shadowOf(activity).receiveResult(photos.intent, android.app.Activity.RESULT_CANCELED, null)
+            val note = "明天的拍摄安排\n9:30 在展厅见面。\n记得带相机、读卡器和充电器。"
+            vm.input.setTextAndPlaceCursorAtEnd(note)
+            advance(250)
+            tap(303f, root.height - 37f)
+            val writing = capture("android-editor", sampleX = 220, sampleY = 703)
+            tap(86f, root.height - 37f)
+            val morePhotos = shadowOf(activity).nextStartedActivityForResult
+            assertEquals(photos.intent.action, morePhotos.intent.action)
+            shadowOf(activity).receiveResult(morePhotos.intent, android.app.Activity.RESULT_CANCELED, null)
+            activity.onBackPressedDispatcher.onBackPressed()
+            val folded = capture("android-editor-folded", sampleX = 220, sampleY = 703)
+            assertNotEquals("Expanded editor must give the draft more room", writing, folded)
+            assertEquals(note, vm.input.text.toString())
+            vm.input.setTextAndPlaceCursorAtEnd("发到我的手机")
+            root.layoutParams = root.layoutParams.apply { width = -1; height = -1 }
             var statusCode = 401
             var scans = 0
             val dav = fakeDav { _, _ -> scans++; statusCode to byteArrayOf() }
@@ -550,6 +772,7 @@ class TimelineTest {
             capture("android-sync-retry")
             tap(295f, 138f)
             waitUntil { scans == 3 && vm.syncIssue.value != null }
+            advance(150)
             tap(354f, 138f)
             assertNull(vm.syncIssue.value)
             assertEquals(3, vm.uiState.value.timeline.size)
@@ -569,6 +792,10 @@ class TimelineTest {
             tap(root.width - 36f, 84f)
             waitUntil { vm.uiState.value.timeline.singleOrNull()?.id == "02" }
             fontScale.floatValue = 2f
+            root.layoutParams = root.layoutParams.apply { width = 320; height = 700 }
+            advance(400)
+            tap(255f, 142f)
+            waitUntil { vm.uiState.value.filter == com.minidrop.app.ui.TimelineFilter.PENDING }
             capture("android-large-retry", 320, 700)
             fontScale.floatValue = 1f
             capture("android-retry", 320, 640)
@@ -637,6 +864,14 @@ class TimelineTest {
             waitUntil { vm.uiState.value.attachments.size == 2 && !vm.uiState.value.sending }
             capture("android-composer")
             val originalDraft = vm.uiState.value.attachments
+            gesture(88f, 88f, 152f)
+            tap(84f, 450f)
+            capture("android-selection-dark")
+            activity.onBackPressedDispatcher.onBackPressed()
+            advance(250)
+            assertEquals(originalDraft, vm.uiState.value.attachments)
+            assertTrue(originalDraft.all { it.file.exists() })
+            assertEquals("发到我的手机", vm.input.text.toString())
             val slow = android.net.Uri.parse("content://drafts/video.mp4")
             val resume = java.util.concurrent.CountDownLatch(1)
             shadowOf(app.contentResolver).registerInputStreamSupplier(slow) {
@@ -647,7 +882,7 @@ class TimelineTest {
                 vm.onFilesPicked(listOf(uris[0], slow))
                 waitUntil { vm.pickingFiles.value?.contains("2/2") == true }
                 capture("android-cancel-pick")
-                tap(350f, 785f)
+                tap(341f, root.height - 37f)
             } finally {
                 resume.countDown()
             }
@@ -658,9 +893,9 @@ class TimelineTest {
             assertEquals(originalDraft.map { it.file }.toSet(), File(app.filesDir, "staging").listFiles().orEmpty().toSet())
             // Keep the same viewport for the press and release, including their recompositions.
             root.layoutParams = root.layoutParams.apply { width = 844; height = 390 }
-            val collapsed = capture("android-composer-compact", 844, 390, 260, 278)
-            tap(70f, 278f)
-            val expanded = capture("android-composer-expanded", 844, 390, 260, 278)
+            val collapsed = capture("android-composer-compact", 844, 390, 260, 304)
+            tap(70f, 304f)
+            val expanded = capture("android-composer-expanded", 844, 390, 260, 304)
             assertNotEquals("Tapping the compact summary must show a file row", collapsed, expanded)
             assertEquals(2, vm.uiState.value.attachments.size)
             vm.clearAttachments()
@@ -668,9 +903,7 @@ class TimelineTest {
             root.layoutParams = root.layoutParams.apply { width = -1; height = -1 }
             var closed = false
             activity.setContent {
-                androidx.compose.runtime.CompositionLocalProvider(
-                    androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, fontScale.floatValue)
-                ) { SettingsScreen(app) { closed = true } }
+                FontSizePreview { SettingsScreen(app) { closed = true } }
             }
             fontScale.floatValue = 2f
             capture("android-settings-large", 320, 700)
@@ -679,6 +912,8 @@ class TimelineTest {
             capture("android-settings")
             tap(190f, 84f)
             fontScale.floatValue = 2f
+            advance(300)
+            tap(root.width / 2f, 91f)
             capture("android-preferences-large", 320, 700)
             fontScale.floatValue = 1f
             val light = capture("android-preferences")
@@ -721,7 +956,7 @@ class TimelineTest {
                     event.recycle()
                     main.idleFor(16, TimeUnit.MILLISECONDS)
                 }
-                main.idleFor(600, TimeUnit.MILLISECONDS)
+                advance(600)
             }
             tap(195f, 320f)
             main.idleFor(60, TimeUnit.MILLISECONDS)
@@ -749,6 +984,203 @@ class TimelineTest {
             assertFalse(confirmed)
             tap(195f, 267f)
             assertTrue("Sharing oversized text must wait for an explicit selection", confirmed)
+
+            // Exercise the same version panel and document picker as the attachment menu.
+            val send = com.minidrop.app.sync.SendService(app, db, { 5000000 }, { java.util.UUID.randomUUID().toString() }, { "我的手机" }, {})
+            val downloads = DownloadService(app, db, { fakeDav(200, ByteArray(2200000) { 2 }) })
+            for ((field, service) in mapOf("send" to send, "download" to downloads))
+                MiniDropApp::class.java.getDeclaredField(field).apply { isAccessible = true }.set(app, service)
+            val versions = sampleHistory()
+            val latest = versions.first().file.fileId
+            val base = versions.last().file.fileId
+            vm.filterBy(com.minidrop.app.ui.TimelineFilter.ALL, "")
+            vm.dismissStatus()
+            vm.input.setTextAndPlaceCursorAtEnd("")
+            activity.setContent { MiniDropTheme { TimelineScreen({}, vm) } }
+            waitUntil { vm.uiState.value.timeline.any { row -> row.files.any { it.fileId == latest } } }
+            assertEquals(listOf(latest), vm.uiState.value.timeline.flatMap { it.files }
+                .filter { it.fileId == base || it.versionRoot == base }.map { it.fileId })
+            capture("android-versions-folded-narrow", 320, 700)
+            capture("android-versions-folded")
+            tap(99f, 253f)
+            waitUntil { org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing == true }
+            advance(650)
+            val versionSheet = requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            assertTrue(versionSheet.isShowing)
+            capture("android-versions-expanded", overlay = versionSheet.window!!.decorView)
+            versionSheet.dismiss()
+            var displayedVersions = 0
+            val history = vm.versions(latest)
+            val night = androidx.compose.runtime.mutableStateOf(false)
+            val narrow = androidx.compose.runtime.mutableStateOf(false)
+            fontScale.floatValue = 1f
+            vm.input.setTextAndPlaceCursorAtEnd("另一个草稿")
+            activity.setContent {
+                FontSizePreview {
+                    MiniDropTheme(night.value) {
+                        androidx.compose.runtime.key(narrow.value, fontScale.floatValue) {
+                            androidx.compose.material3.Scaffold { insets ->
+                                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.fillMaxSize().padding(insets)) {
+                                    val rows = history.collectAsState(versions).value
+                                    androidx.compose.runtime.SideEffect { displayedVersions = rows.size }
+                                    com.minidrop.app.ui.FileVersionsContent(vm, rows.first { it.file.fileId == latest }, rows, false) {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            capture("android-versions", 390, 540)
+            narrow.value = true
+            val normalEdge = capture("android-versions-narrow", 320, 700, 300, 100)
+            fontScale.floatValue = 2f
+            val largeEdge = capture("android-versions-large", 320, 700, 300, 100)
+            fontScale.floatValue = 1f
+            narrow.value = false
+            night.value = true
+            capture("android-versions-dark", 390, 540)
+            night.value = false
+            tap(295f, 163f)
+            val versionPicker = checkNotNull(shadowOf(activity).nextStartedActivityForResult)
+            assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT, versionPicker.intent.action)
+            assertFalse(versionPicker.intent.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
+            val chosen = android.net.Uri.parse("content://drafts/毕业论文.docx")
+            shadowOf(app.contentResolver).registerInputStreamSupplier(chosen) { "修改后的正文".byteInputStream() }
+            shadowOf(activity).receiveResult(versionPicker.intent, android.app.Activity.RESULT_OK, android.content.Intent().setData(chosen))
+            advance(200)
+            capture("android-versions-edit", 390, 640)
+            tap(247f, 279f)
+            advance(300)
+            tap(330f, 357f)
+            capture("android-versions-restore", 390, 580)
+            tap(306f, 217f)
+            waitUntil { displayedVersions == 4 }
+            capture("android-versions-result", 390, 604)
+            val restored = runBlocking { db.fileDao().versions(base).first() }
+            assertEquals("从 v2 恢复", restored.note)
+            assertEquals(4, restored.file.versionNumber)
+            assertEquals(2200000, restored.file.size)
+            tap(299f, 163f)
+            val returnPicker = checkNotNull(shadowOf(activity).nextStartedActivityForResult)
+            shadowOf(activity).receiveResult(returnPicker.intent, android.app.Activity.RESULT_OK, android.content.Intent().setData(chosen))
+            advance(300)
+            tap(308f, 280f)
+            waitUntil { displayedVersions == 5 }
+            val returned = runBlocking { db.fileDao().versions(base).first() }
+            assertEquals(5, returned.file.versionNumber)
+            assertEquals("修改后的正文", File(returned.file.sourcePath!!).readText())
+            assertEquals("另一个草稿", vm.input.text.toString())
+            assertEquals("The entire narrow file card must be visible", android.graphics.Color.WHITE, normalEdge)
+            assertEquals("The card should be visible at 200% font scale", android.graphics.Color.WHITE, largeEdge)
+
+            // Robolectric's MIME map starts empty. Use Android's JPEG mapping for the camera output.
+            shadowOf(android.webkit.MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("jpg", "image/jpeg")
+            // Return a full JPEG through the same output URI used by an external camera.
+            activity.setContent { MiniDropTheme { TimelineScreen({}, vm) } }
+            vm.dismissStatus()
+            vm.input.setTextAndPlaceCursorAtEnd("保留这份草稿")
+            waitUntil { vm.uiState.value.attachments.isEmpty() && !vm.uiState.value.sending }
+            capture("android-camera")
+            fun cameraResult(accept: Boolean, writePhoto: Boolean = true): File {
+                tap(86f, root.height - 37f)
+                val request = checkNotNull(shadowOf(activity).nextStartedActivityForResult).intent
+                assertEquals(android.provider.MediaStore.ACTION_IMAGE_CAPTURE, request.action)
+                @Suppress("DEPRECATION")
+                val output = requireNotNull(request.getParcelableExtra<android.net.Uri>(android.provider.MediaStore.EXTRA_OUTPUT))
+                assertEquals("content", output.scheme)
+                assertEquals(activity.packageName + ".fileprovider", output.authority)
+                val file = File(app.filesDir, "staging/${output.lastPathSegment}")
+                assertTrue(file.exists())
+                if (writePhoto) {
+                    val photo = Bitmap.createBitmap(840, 640, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff296ecd.toInt()) }
+                    file.outputStream().use { assertTrue(photo.compress(Bitmap.CompressFormat.JPEG, 93, it)) }
+                    photo.recycle()
+                }
+                shadowOf(activity).receiveResult(request,
+                    if (accept) android.app.Activity.RESULT_OK else android.app.Activity.RESULT_CANCELED, null)
+                advance(180)
+                return file
+            }
+            assertFalse(cameraResult(false).exists())
+            assertFalse(cameraResult(true, false).exists())
+            val firstShot = cameraResult(true)
+            val secondShot = cameraResult(true)
+            waitUntil { vm.uiState.value.attachments.size == 2 }
+            assertEquals(listOf(firstShot, secondShot), vm.uiState.value.attachments.map { it.file })
+            capture("android-camera-draft")
+            vm.previewAttachment(vm.uiState.value.attachments.last())
+            assertEquals(2, vm.imagePreview.value!!.images.size)
+            vm.dismissImagePreview()
+            vm.removeAttachment(vm.uiState.value.attachments.last())
+            assertFalse(secondShot.exists())
+            val prefs = app.settingsSnapshot
+            runBlocking { app.settings.save(prefs.rootUrl, prefs.account, prefs.deviceName, prefs.maxFileBytes,
+                prefs.notifyOnSend, autoSendPhotos = true) }
+            waitUntil { vm.uiState.value.autoSendPhotos }
+            capture("android-camera-auto")
+            val direct = cameraResult(true)
+            waitUntil { vm.uiState.value.timeline.any { row -> row.files.any { it.sourcePath == direct.path } } }
+            val sent = vm.uiState.value.timeline.single { row -> row.files.any { it.sourcePath == direct.path } }
+            assertEquals("queued", sent.jobState)
+            assertNull(sent.text)
+            assertEquals("image/jpeg", sent.files.single().mime)
+            assertEquals(840, android.graphics.BitmapFactory.decodeFile(direct.path).width)
+            assertArrayEquals(firstShot.readBytes(), direct.readBytes())
+            assertEquals("保留这份草稿", vm.input.text.toString())
+            assertEquals(firstShot, vm.uiState.value.attachments.single().file)
+            vm.clearAttachments()
+            assertFalse(firstShot.exists())
+            assertTrue(direct.exists())
+
+            val lanDark = androidx.compose.runtime.mutableStateOf(false)
+            val address = java.net.InetAddress.getByName("127.0.0.1") as java.net.Inet4Address
+            activity.setContent {
+                MiniDropTheme(lanDark.value) {
+                    com.minidrop.app.ui.LanScreen(app.settingsSnapshot, {}) {
+                        listOf(com.minidrop.app.sync.LanAdapter("测试热点", address))
+                    }
+                }
+            }
+            var scanned: String? = null
+            waitUntil {
+                if (scanned == null) {
+                    capture("android-lan")
+                    val shot = android.graphics.BitmapFactory.decodeFile("build/reports/minidrop-ui/android-lan.png")
+                    val qrPixels = IntArray(shot.width * shot.height)
+                    shot.getPixels(qrPixels, 0, shot.width, 0, 0, shot.width, shot.height)
+                    val source = com.google.zxing.RGBLuminanceSource(shot.width, shot.height, qrPixels)
+                    val binary = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+                    scanned = try { com.google.zxing.qrcode.QRCodeReader().decode(binary).text }
+                        catch (_: com.google.zxing.NotFoundException) { null }
+                    shot.recycle()
+                }
+                scanned != null
+            }
+            assertTrue(scanned!!.startsWith("http://127.0.0.1:"))
+            lanDark.value = true
+            capture("android-lan-dark", 320, 700)
+            val browser = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).build()
+            val addressUrl = requireNotNull(scanned)
+            fun browse(path: String) = browser.newCall(okhttp3.Request.Builder().url(addressUrl + path).build()).execute()
+            tap(235f, 461f)
+            val lanPicker = checkNotNull(shadowOf(activity).nextStartedActivityForResult).intent
+            assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT, lanPicker.action)
+            assertTrue(lanPicker.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
+            val source = android.net.Uri.parse("content://drafts/资料.txt")
+            shadowOf(app.contentResolver).registerInputStreamSupplier(source) { "来自手机".byteInputStream() }
+            shadowOf(activity).receiveResult(lanPicker, android.app.Activity.RESULT_OK, android.content.Intent().setData(source))
+            waitUntil { browse("/files").use { it.body!!.string().contains("资料.txt") } }
+            browse("/get/1").use { assertEquals("来自手机", it.body!!.string()) }
+            val upload = okhttp3.Request.Builder().url("$addressUrl/send").header("X-File-Name", android.net.Uri.encode("回复.txt"))
+                .post("来自电脑".toRequestBody()).build()
+            browser.newCall(upload).execute().use { assertEquals(201, it.code) }
+            lanDark.value = false
+            capture("android-lan-received")
+            activity.setContent {
+                MiniDropTheme { com.minidrop.app.ui.LanScreen(app.settingsSnapshot, {}) { emptyList() } }
+            }
+            advance(480)
+            capture("android-lan-offline")
         } finally {
             vm.viewModelScope.cancel()
             controller.pause().stop().destroy()

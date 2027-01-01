@@ -65,7 +65,6 @@ public partial class MainWindow : Window
     private long _lastScrollFrame;
     private bool _animatingScroll;
     private (MessageViewModel Message, double Top)? _scrollAnchor;
-    private bool _hintedOnce;
     private bool _ctrlEnter;
     private bool _expandedInput;
     private int _newCount;
@@ -107,7 +106,12 @@ public partial class MainWindow : Window
         };
         _vm.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName is nameof(_vm.SearchText) or nameof(_vm.Filter)) ScrollToLatest();
+            if (e.PropertyName is nameof(_vm.SearchText) or nameof(_vm.Filter))
+            {
+                LeaveSelection();
+                ScrollToLatest();
+            }
+            if (Selecting && e.PropertyName == nameof(_vm.Busy)) UpdateSelection();
             if (e.PropertyName == nameof(_vm.DraftSummary) && _vm.Attachments.Count == 0)
                 SetDraftFilesVisible(true);
             if (e.PropertyName == nameof(_vm.HasDraftIssue)) ShowDraftIssue();
@@ -122,6 +126,7 @@ public partial class MainWindow : Window
     {
         var cards = TimelineContainers().Select(item => item.DataContext).OfType<MessageViewModel>().ToArray();
         _vm.PollJobStates(cards);
+        if (Selecting) UpdateSelection();
         return cards.Length;
     }
 
@@ -152,7 +157,7 @@ public partial class MainWindow : Window
     private void MaximizeButton_Click(object sender, RoutedEventArgs e) =>
         WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
-    private void CloseButton_Click(object sender, RoutedEventArgs e) => TryHideToTray();
+    private void CloseButton_Click(object sender, RoutedEventArgs e) => HideToTray();
 
     private void SettingsTitleButton_Click(object sender, RoutedEventArgs e) => App.ShowSettings();
 
@@ -174,6 +179,8 @@ public partial class MainWindow : Window
         PinButton.SetResourceReference(ForegroundProperty, Topmost ? "AccentFillColorDefaultBrush" : "TextFillColorPrimaryBrush");
     }
 
+    private void Lan_Click(object sender, RoutedEventArgs e) => new LanWindow { Owner = this }.ShowDialog();
+
     private void Downloads_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -187,6 +194,8 @@ public partial class MainWindow : Window
 
     private void UpdateCompactLayout()
     {
+        if (RootBorder.ActualWidth < 448) SearchShortcut.Visibility = Visibility.Collapsed;
+        else SearchShortcut.ClearValue(VisibilityProperty);
         bool compact = RootBorder.ActualHeight < 600;
         var normal = compact ? 57 : 122;
         var room = RootBorder.ActualHeight - 288 - DraftFiles.ActualHeight - (_vm.TextTooLong ? 32 : 0);
@@ -238,18 +247,6 @@ public partial class MainWindow : Window
     private void DraftSummary_Click(object sender, RoutedEventArgs e) =>
         SetDraftFilesVisible(AttachmentScroll.Visibility != Visibility.Visible);
 
-    /// <summary>关闭/隐藏到托盘：首次给出气泡提示（§9.4）。</summary>
-    private void TryHideToTray()
-    {
-        HideToTray();
-        if (!_hintedOnce)
-        {
-            _hintedOnce = true;
-            App.ShowTrayBalloon("MiniDrop 仍在后台运行",
-                "点击托盘图标重新打开窗口；右键托盘图标 → 退出");
-        }
-    }
-
     protected override void OnStateChanged(EventArgs e)
     {
         base.OnStateChanged(e);
@@ -288,7 +285,7 @@ public partial class MainWindow : Window
     {
         // Alt+F4 等系统关闭 → 隐藏到托盘（§9.4）
         e.Cancel = true;
-        TryHideToTray();
+        HideToTray();
     }
 
     private void AddFilesButton_Click(object sender, RoutedEventArgs e)
@@ -320,6 +317,15 @@ public partial class MainWindow : Window
         {
             _vm.CopyText(message.Text);
         }
+    }
+
+    private void Versions_Click(object sender, RoutedEventArgs e) => ShowVersions(sender, false);
+    private void NewVersion_Click(object sender, RoutedEventArgs e) => ShowVersions(sender, true);
+
+    private void ShowVersions(object sender, bool compose)
+    {
+        if (sender is not FrameworkElement { DataContext: FileItemViewModel file }) return;
+        new FileVersionsWindow(_vm, file.FileId, compose) { Owner = this }.ShowDialog();
     }
 
     private void CopyFileName_Click(object sender, RoutedEventArgs e)
@@ -418,17 +424,24 @@ public partial class MainWindow : Window
     {
         if (e.Key == Key.Escape)
         {
-            if (_expandedInput && !SearchBox.IsKeyboardFocusWithin) SetInputExpanded(false);
+            if (Selecting) LeaveSelection();
+            else if (_expandedInput && !SearchBox.IsKeyboardFocusWithin) SetInputExpanded(false);
             else if (SearchBox.Text.Length > 0) ClearSearch_Click(sender, e);
             else if (_vm.IsFiltering) _vm.ClearFilter();
             else if (SearchBox.IsKeyboardFocusWithin) InputBox.Focus();
             else HideToTray();
         }
-        else if (e.Key == Key.E && _modifiers() == (ModifierKeys.Control | ModifierKeys.Shift)) SetInputExpanded(!_expandedInput);
+        else if (!SearchBox.IsKeyboardFocusWithin && HandleSelectionKey(e)) { }
+        else if (e.Key == Key.E && _modifiers() == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            LeaveSelection();
+            SetInputExpanded(!_expandedInput);
+        }
         else if (e.Key == Key.F1) App.ShowSettings(openShortcuts: true);
         else if (e.Key == Key.F5) _ = _vm.RefreshAsyncCommand.ExecuteAsync(null);
         else if (e.Key == Key.F6)
         {
+            if (Selecting) LeaveSelection();
             if (TimelineList.IsKeyboardFocusWithin) InputBox.Focus();
             else FocusMessage(TimelineList.SelectedIndex);
         }
@@ -439,10 +452,12 @@ public partial class MainWindow : Window
                 case >= Key.D1 and <= Key.D6: FilterTabs.SelectedIndex = e.Key - Key.D1; break;
                 case Key.F: SearchBox.Focus(); SearchBox.SelectAll(); break;
                 case Key.V when !SearchBox.IsKeyboardFocusWithin && !InputBox.IsKeyboardFocusWithin:
+                    LeaveSelection();
                     InputBox.Focus();
                     ApplicationCommands.Paste.Execute(null, InputBox);
                     break;
-                case Key.O: AddFilesButton_Click(sender, e); break;
+                case Key.O: LeaveSelection(); AddFilesButton_Click(sender, e); break;
+                case Key.L: Lan_Click(sender, e); break;
                 case Key.J: Downloads_Click(sender, e); break;
                 case Key.OemComma: App.ShowSettings(); break;
                 default: return;
@@ -620,11 +635,10 @@ public partial class MainWindow : Window
         _animatingScroll = false;
     }
 
-    private void TimelineList_PreviewMouseDown(object sender, MouseButtonEventArgs e) => StopScrollAnimation();
     private void TimelineList_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         StopScrollAnimation();
-        if (e.OriginalSource is not ListBoxItem { DataContext: MessageViewModel message }) return;
+        if (Selecting || e.OriginalSource is not ListBoxItem { DataContext: MessageViewModel message }) return;
         switch (_modifiers(), e.Key)
         {
             case (ModifierKeys.Control, Key.C) when message.HasText: _vm.CopyText(message.Text); break;

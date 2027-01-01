@@ -38,6 +38,7 @@ public sealed record WebDavOptions
     public required string RootUrl { get; init; }      // 规范化为以 / 结尾
     public required string Account { get; init; }
     public required Func<string?> PasswordProvider { get; init; }
+    public bool UseSystemProxy { get; init; }
     public string UserAgent { get; init; } = "MiniDrop/1.0";
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(30);
     // File uploads may take much longer than metadata requests. Only stop stalled transfers.

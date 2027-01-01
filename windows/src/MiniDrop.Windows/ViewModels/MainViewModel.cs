@@ -43,6 +43,18 @@ public partial class FileItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanUseFile))]
     private bool _sourceUnavailable;
     public bool CanUseFile => !SourceUnavailable;
+    [ObservableProperty] private bool _canRevise;
+    [ObservableProperty] private string? _versionLabel;
+
+    public static string? ModifiedCopy(FileRow row)
+    {
+        if (row.CachePath is { } cached && File.Exists(cached) && !DownloadService.HasCachedCopy(row))
+            return cached;
+        if (row.SourcePath is not { } path) return null;
+        var info = new FileInfo(path);
+        return info.Exists && (info.Length != row.Size || row.SourceModifiedAt is { } modified &&
+            new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds() != modified) ? path : null;
+    }
     public string LocationHint => SourceUnavailable ? $"还原原件后可重试\n{_row?.SourcePath}"
         : LocalPath is null ? Name : $"可拖至桌面或其他应用\n{LocalPath}";
     [ObservableProperty] private bool _hasFailed;
@@ -64,6 +76,7 @@ public partial class FileItemViewModel : ObservableObject
     [ObservableProperty] private string _previewLabel = "点击加载图片";
     private string? _imageKey;
     private FileRow? _row;
+    public long Size => _row?.Size ?? 0;
     private bool _previewRequested;
 
     public void RequestThumbnail()
@@ -98,19 +111,24 @@ public partial class FileItemViewModel : ObservableObject
     public void RefreshState(FileRow row, bool hasJob = false)
     {
         _row = row;
+        CanRevise = !hasJob;
+        VersionLabel = row.VersionNumber > 1 ? $"v{row.VersionNumber}" : null;
         IsImage = FileTypes.IsImage(row.Name, row.Mime);
         LocalPath = GetLocalPath();
         if (IsImage && _previewRequested) UpdateThumbnail(LocalPath);
         IsLocal = LocalPath is not null;
         SourceUnavailable = !IsLocal && (row.State is FileStates.Pending or FileStates.Uploading ||
             row.State == FileStates.Uploaded && hasJob);
-        HasFailed = SourceUnavailable || row.State == FileStates.Failed;
         Busy = row.State == FileStates.Downloading;
-        var edited = !IsLocal && File.Exists(row.CachePath);
+        var part = IsLocal || Busy || hasJob ? null : new FileInfo(Path.Combine(Services.Options().DownloadDir, row.FileId + ".part"));
+        var paused = part is { Exists: true, Length: > 0 };
+        HasFailed = SourceUnavailable || (!paused && row.State == FileStates.Failed);
+        var edited = !IsLocal && CanRevise && ModifiedCopy(row) is not null;
         StateText = row.State switch
         {
             _ when SourceUnavailable => File.Exists(row.SourcePath) ? "原件已修改" : "原件已移走",
             FileStates.Cached when IsLocal => "已下载",
+            _ when paused => $"已下载 {MainViewModel.FormatBytes(part!.Length)}",
             FileStates.Failed => "下载失败",
             _ when edited => "本机已修改",
             FileStates.Uploaded when IsLocal => "本机文件",
@@ -118,7 +136,7 @@ public partial class FileItemViewModel : ObservableObject
             _ => "",
         };
         ActionText = SourceUnavailable ? "查看原位置" : IsLocal ? (IsImage ? "预览" : "打开")
-            : HasFailed ? "重试" : edited ? "取回原件" : IsImage ? "下载图片" : "下载并打开";
+            : paused ? "继续下载" : HasFailed ? "重试" : edited ? "取回原件" : IsImage ? "下载图片" : "下载并打开";
         if (!Busy) Progress = 0;
     }
 
@@ -189,6 +207,17 @@ public partial class MessageViewModel : ObservableObject
     [RelayCommand]
     private void ToggleText() => TextExpanded = !TextExpanded;
     public ObservableCollection<FileItemViewModel> Files { get; } = [];
+    public int FoldedCount { get; internal set; }
+
+    public MessageViewModel()
+    {
+        Files.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(HasMultipleDownloads));
+            OnPropertyChanged(nameof(CanCopyAll));
+        };
+    }
+
     public bool HasMultipleDownloads => (!IsOutgoing || BatchActive) && Files.Count > 1;
     public bool CanCopyAll => !BatchActive && Files.Count > 1;
     [ObservableProperty]
@@ -354,8 +383,11 @@ public partial class MainViewModel : ObservableObject
     partial void OnFilterChanged(TimelineFilter value) => ChangeFilter();
     partial void OnSearchTextChanged(string value) => ChangeFilter();
 
+    private string _contextId = "";
+
     private void ChangeFilter()
     {
+        _contextId = "";
         if (SyncIssue?.LoadingOlder == true) SyncIssue = null;
         ChangingFilter = true;
         try
@@ -379,6 +411,8 @@ public partial class MainViewModel : ObservableObject
     public int ShowContext(string id)
     {
         ClearFilter();
+        _contextId = id;
+        ReloadFromDb();
         while (!_byId.ContainsKey(id) && !_localEndReached) AppendLocalPage();
         if (_byId.TryGetValue(id, out var target)) return Timeline.IndexOf(target);
         StatusText = "这条投递已移除";
@@ -386,11 +420,15 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void ToggleFavorite(MessageViewModel message)
+    private void ToggleFavorite(MessageViewModel message) => ToggleFavorites([message]);
+
+    public void ToggleFavorites(IReadOnlyList<MessageViewModel> messages)
     {
-        _messages.SetFavorite(message.Id, !message.IsFavorite);
-        message.IsFavorite = !message.IsFavorite;
-        StatusText = message.IsFavorite ? "已收藏到本机，仍按 90 天保留" : "已取消收藏";
+        if (messages.Count == 0) return;
+        var favorite = !messages.All(m => m.IsFavorite);
+        _messages.SetFavorites(messages.Select(m => m.Id), favorite);
+        foreach (var message in messages) message.IsFavorite = favorite;
+        StatusText = favorite ? "已收藏到本机，仍按 90 天保留" : "已取消收藏";
         if (Filter == TimelineFilter.Favorites) ReloadFromDb();
     }
 
@@ -549,7 +587,7 @@ public partial class MainViewModel : ObservableObject
 
     private IReadOnlyList<TimelineRow> ReadLocalPage(int limit, int offset)
     {
-        var rows = _messages.TimelinePage(limit + 1, offset, Filter, SearchText);
+        var rows = _messages.TimelinePage(limit + 1, offset, Filter, SearchText, _contextId);
         _localEndReached = rows.Count <= limit;
         return _localEndReached ? rows : rows.Take(limit).ToArray();
     }
@@ -591,7 +629,7 @@ public partial class MainViewModel : ObservableObject
         {
             existing.IsFavorite = row.IsFavorite;
             existing.ApplyJob(row.Job);
-            SyncFiles(existing, files);
+            SyncFiles(existing, files, row.FoldedIds);
             return;
         }
         var vm = MessageViewModel.From(row, IsFiltering);
@@ -608,15 +646,21 @@ public partial class MainViewModel : ObservableObject
             index--;
         }
         Timeline.Insert(index, vm);
-        SyncFiles(vm, files);
+        SyncFiles(vm, files, row.FoldedIds);
     }
 
-    private void SyncFiles(MessageViewModel vm, IEnumerable<FileRow> rows)
+    private void SyncFiles(MessageViewModel vm, IEnumerable<FileRow> rows, IReadOnlySet<string>? folded)
     {
+        vm.FoldedCount = folded?.Count ?? 0;
+        if (folded is not null)
+            for (var i = vm.Files.Count - 1; i >= 0; i--)
+                if (folded.Contains(vm.Files[i].FileId)) vm.Files.RemoveAt(i);
         if (!rows.Any()) return;
         var byFile = vm.Files.ToDictionary(f => f.FileId);
+        var index = 0;
         foreach (var row in rows)
         {
+            if (folded?.Contains(row.FileId) == true) continue;
             if (!byFile.TryGetValue(row.FileId, out var fvm))
             {
                 if (!_activeDownloads.TryGetValue(row.FileId, out fvm))
@@ -630,8 +674,9 @@ public partial class MainViewModel : ObservableObject
                     fvm.ActionRequested += FileActionAsync;
                     fvm.QuickActionRequested += FileQuickAction;
                 }
-                vm.Files.Add(fvm);
+                vm.Files.Insert(index, fvm);
             }
+            index++;
             fvm.RefreshState(row, vm.HasJob);
         }
     }
@@ -686,6 +731,30 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    public IReadOnlyList<FileVersionRow> Versions(string fileId) => _files.Versions(fileId);
+
+    public Task OpenVersionAsync(FileRow row)
+    {
+        var item = _byId.GetValueOrDefault(row.MessageId)?.Files.FirstOrDefault(f => f.FileId == row.FileId)
+            ?? new FileItemViewModel { FileId = row.FileId, Name = row.Name };
+        return RunFileActionAsync(item, "open", previewAfterDownload: true);
+    }
+
+    public async Task<SendResult> SendVersionAsync(FileRow source, string? path, string? note, bool keepName,
+        CancellationToken ct, IProgress<long> progress)
+    {
+        if (path is null && !_isConfigured()) return SendResult.Fail("请先连接 WebDAV 再恢复");
+        var result = path is null
+            ? await Services.Download.RestoreVersionAsync(source.FileId, Services.Send, ct, progress)
+            : await Services.Send.EnqueueFilesAsync([path], note?.Trim(), source.FileId, keepName);
+        if (!result.Ok) return result;
+        _contextId = "";
+        ReloadFromDb();
+        StatusText = _isConfigured() ? "新版已加入发送队列" : "新版已在本机排队，连接 WebDAV 后上传";
+        NotifySend(true);
+        return result;
+    }
+
     public async Task<bool> SendFilesAsync(IReadOnlyList<string> paths, string? text)
     {
         if (paths.Count == 0)
@@ -715,6 +784,7 @@ public partial class MainViewModel : ObservableObject
         try
         {
             var outcome = await Services.Sync.RefreshAsync(CancellationToken.None);
+            _contextId = "";
             _remoteEndReached = false;
             ReloadFromDb();
             if (outcome.ScanErrorCode is { } code) SyncIssue = new(code, false);
@@ -788,35 +858,36 @@ public partial class MainViewModel : ObservableObject
         await Task.CompletedTask;
     }
 
-    public async Task DeleteAsync(string? messageId)
+    public Task DeleteAsync(string? messageId) =>
+        messageId is not null && _byId.TryGetValue(messageId, out var message)
+            ? DeleteSelectionAsync([message]) : Task.CompletedTask;
+
+    public async Task<bool> DeleteSelectionAsync(IReadOnlyList<MessageViewModel> cards)
     {
-        if (Busy || string.IsNullOrEmpty(messageId) || !_byId.TryGetValue(messageId, out var message))
-            return;
-        // 未发布的消息只删本机（无需网络/配置）；已发布的要走全端删除协议
-        var unpublished = _jobs.Get(messageId) is not null;
-        if (!unpublished && !EnsureConfigured())
-            return;
-        if (!Views.ConfirmationWindow.ForDeletion(message, unpublished).Ask(System.Windows.Application.Current.MainWindow))
-            return;
-        _batchDownloads.GetValueOrDefault(messageId)?.Cancel();
+        if (Busy || cards.Count == 0) return false;
+        // 按确认时的状态决定删除范围，排队期间完成的投递必须重新确认。
+        var pending = cards.Where(m => m.HasJob).Select(m => m.Id).ToHashSet();
+        if (pending.Count < cards.Count && !EnsureConfigured()) return false;
+        var confirmation = Views.ConfirmationWindow.ForDeletion(cards, pending.Count);
+        if (!confirmation.Ask(System.Windows.Application.Current.MainWindow)) return false;
         Busy = true;
         try
         {
-            var result = await Services.Delete.DeleteAsync(messageId, CancellationToken.None, localOnly: unpublished);
-            if (!result.Ok)
+            var removed = 0;
+            string? error = null;
+            for (var i = 0; i < cards.Count; i++)
             {
-                StatusText = result.ErrorText ?? "删除失败";
+                var id = cards[i].Id;
+                _batchDownloads.GetValueOrDefault(id)?.Cancel();
+                if (cards.Count > 1) StatusText = $"正在删除 {i + 1}/{cards.Count}";
+                var result = await Services.Delete.DeleteAsync(id, CancellationToken.None, localOnly: pending.Contains(id));
+                if (result.Ok) removed++;
+                else error = result.ErrorText ?? "删除失败";
             }
-            else
-            {
-                if (_byId.Remove(messageId))
-                {
-                    var vm = Timeline.FirstOrDefault(m => m.Id == messageId);
-                    if (vm is not null) { Timeline.Remove(vm); _localOffset--; }
-                }
-                UpdateHistoryButton();
-                StatusText = "已删除";
-            }
+            ReloadFromDb();
+            StatusText = cards.Count == 1 ? error ?? "已删除"
+                : error == null ? $"已删除 {removed} 条投递" : $"已删除 {removed}/{cards.Count} 条，{error}";
+            return true;
         }
         finally
         {
@@ -861,32 +932,42 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    public async Task DownloadAllAsync(MessageViewModel message, bool copy = false)
+    public Task DownloadAllAsync(MessageViewModel message, bool copy = false)
     {
         if (_batchDownloads.TryGetValue(message.Id, out var active))
         {
             active.Cancel();
-            return;
+            return Task.CompletedTask;
         }
-        if (copy ? !message.CanCopyAll : !message.HasMultipleDownloads) return;
-        if (message.Files.Any(f => f.GetLocalPath() is null) && !EnsureConfigured()) return;
+        if (copy ? !message.CanCopyAll : !message.HasMultipleDownloads) return Task.CompletedTask;
+        return DownloadSelectionAsync([message], copy);
+    }
+
+    public async Task DownloadSelectionAsync(IReadOnlyList<MessageViewModel> cards, bool copy = false)
+    {
+        var messages = cards.Where(m => m.Files.Count > 0 && (copy || !m.HasJob)).ToArray();
+        if (messages.Length == 0 || messages.Any(m => m.BatchActive)) return;
+        var files = messages.SelectMany(m => m.Files.Select(file => (m.Id, File: file))).ToArray();
+        if (files.Any(f => f.File.GetLocalPath() is null) && !EnsureConfigured()) return;
         if (SyncIssue?.FileError is not null) SyncIssue = null;
         using var cancellation = new CancellationTokenSource();
-        _batchDownloads.Add(message.Id, cancellation);
-        message.BatchActive = true;
-        var files = message.Files.ToArray();
+        foreach (var message in messages)
+        {
+            _batchDownloads.Add(message.Id, cancellation);
+            message.BatchActive = true;
+        }
         var paths = new StringCollection();
         try
         {
             for (var i = 0; i < files.Length; i++)
             {
-                if (cancellation.IsCancellationRequested || !_messages.Exists(message.Id)) break;
-                var file = _byId.GetValueOrDefault(message.Id)?.Files.FirstOrDefault(f => f.FileId == files[i].FileId) ?? files[i];
+                var (id, original) = files[i];
+                if (cancellation.IsCancellationRequested || !_messages.Exists(id)) break;
+                var file = _byId.GetValueOrDefault(id)?.Files.FirstOrDefault(f => f.FileId == original.FileId) ?? original;
                 StatusText = copy ? $"正在准备复制 {i + 1}/{files.Length}" : $"正在下载附件 {i + 1}/{files.Length}";
                 await RunFileActionAsync(file, "download", cancellation.Token);
                 if (file.GetLocalPath() is { } path) paths.Add(path);
             }
-            if (!_messages.Exists(message.Id)) return;
             if (cancellation.IsCancellationRequested) StatusText = $"已取消批量下载，{paths.Count} 个附件可用";
             else if (paths.Count != files.Length) StatusText = $"已完成 {paths.Count}/{files.Length} 个附件，可重试未完成的下载";
             else if (copy)
@@ -898,13 +979,17 @@ public partial class MainViewModel : ObservableObject
         }
         finally
         {
-            _batchDownloads.Remove(message.Id);
-            message.BatchActive = false;
-            if (_byId.TryGetValue(message.Id, out var current)) current.BatchActive = false;
+            foreach (var message in messages)
+            {
+                _batchDownloads.Remove(message.Id);
+                message.BatchActive = false;
+                if (_byId.TryGetValue(message.Id, out var current)) current.BatchActive = false;
+            }
         }
     }
 
-    public async Task RunFileActionAsync(FileItemViewModel file, string action, CancellationToken ct = default)
+    public async Task RunFileActionAsync(FileItemViewModel file, string action, CancellationToken ct = default,
+        bool previewAfterDownload = false)
     {
         if (file.Busy) return;
         var row = _files.Get(file.FileId);
@@ -960,11 +1045,11 @@ public partial class MainViewModel : ObservableObject
                     SyncIssue = new(result.RemoteStatus == DavStatus.AuthError ? ErrorCodes.Auth : null, false, FileError: result.ErrorText);
                     StatusText = "";
                 }
-                else StatusText = result.ErrorText ?? "下载已取消";
+                else StatusText = result.ErrorText ?? "下载已暂停，可继续下载";
                 return;
             }
             StatusText = preserveEdits ? "已另存原件，保留本机修改" : "下载完成";
-            if (fresh.CachePath is { } path && !(file.IsImage && action == "open"))
+            if (fresh.CachePath is { } path && (previewAfterDownload || !file.IsImage || action != "open"))
                 UseLocalFile(file.Name, file.IsImage, action, path, row.MessageId);
         }
         finally

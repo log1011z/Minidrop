@@ -37,35 +37,32 @@
 
         <Style x:Key="SmallAction" TargetType="Button" BasedOn="{StaticResource IconButton}">
             <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
-            <Setter Property="MinHeight" Value="26" />
-            <Setter Property="Height" Value="26" />
-            <Setter Property="Width" Value="30" />
+            <Setter Property="MinHeight" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Width" Value="32" />
             <Setter Property="FontSize" Value="14" />
         </Style>
 
         <Style x:Key="FilterTab" TargetType="ListBoxItem">
+            <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocusRing}" />
             <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
-            <Setter Property="MinWidth" Value="45" />
-            <Setter Property="Height" Value="36" />
-            <Setter Property="Margin" Value="0,0,2,0" />
+            <Setter Property="Height" Value="32" />
             <Setter Property="FontSize" Value="14" />
+            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
-                        <Grid Background="Transparent">
-                            <Border x:Name="Hover" CornerRadius="4" Margin="0,0,0,4" />
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="7,0,7,4" />
-                            <Border x:Name="Mark" Height="3" CornerRadius="1.5" VerticalAlignment="Bottom"
-                                    Background="{DynamicResource AccentFillColorDefaultBrush}" Width="22" Visibility="Hidden" />
-                        </Grid>
+                        <Border x:Name="Segment" Background="Transparent" CornerRadius="9" Margin="1,0">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Hover" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                <Setter TargetName="Segment" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
                                 <Setter Property="FontWeight" Value="SemiBold" />
-                                <Setter TargetName="Mark" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="Segment" Property="Background" Value="{DynamicResource ControlSolidFillColorDefaultBrush}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -86,6 +83,9 @@
                 </MenuItem.Style>
             </MenuItem>
             <Separator />
+            <MenuItem Header="版本历史…" Click="Versions_Click" />
+            <MenuItem Header="回传新版…" Click="NewVersion_Click" IsEnabled="{Binding CanRevise}" />
+            <Separator />
             <MenuItem Header="另存副本…" Click="SaveCopy_Click" IsEnabled="{Binding CanUseFile}" />
             <MenuItem Header="复制文件" Command="{Binding CopyFileCommand}" IsEnabled="{Binding CanUseFile}" />
             <MenuItem Header="复制文件名" Click="CopyFileName_Click" />
@@ -93,9 +93,9 @@
         </ContextMenu>
 
         <DataTemplate DataType="{x:Type vm:FileItemViewModel}">
-            <Border Margin="0,8,0,0" Padding="10,9,6,9" CornerRadius="6"
-                    Background="{DynamicResource SubtleFillColorSecondaryBrush}" ContextMenu="{StaticResource FileMenu}">
-                <StackPanel>
+            <StackPanel Background="Transparent" ContextMenu="{StaticResource FileMenu}">
+                <Border x:Name="FileSeparator" Height="1" Margin="56,0,12,0" Background="#255E7B9E" />
+                <StackPanel Margin="10,9,6,9">
                     <Button x:Name="ImageTarget" Command="{Binding ActionCommand}" Style="{StaticResource QuietButton}" Padding="0"
                             Margin="0,0,4,8" Visibility="{Binding IsImage, Converter={StaticResource BoolToVis}}"
                             AutomationProperties.Name="{Binding ActionText}">
@@ -113,7 +113,7 @@
                                 ToolTip="{Binding LocationHint}" AutomationProperties.Name="{Binding Name}"
                                 Cursor="Hand" Focusable="False" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                                 PreviewMouseLeftButtonDown="File_DragStart" PreviewMouseMove="File_DragMove" />
-                        <Border CornerRadius="6" Width="36" Height="38" Margin="0,0,10,0" IsHitTestVisible="False"
+                        <Border CornerRadius="10" Width="36" Height="38" Margin="0,0,10,0" IsHitTestVisible="False"
                                 Background="{DynamicResource LayerFillColorAltBrush}">
                             <TextBlock Text="{Binding FileIcon}" FontSize="20" Style="{StaticResource FileIcon}" />
                         </Border>
@@ -129,18 +129,39 @@
                                          Visibility="{Binding Busy, Converter={StaticResource BoolToVis}}" />
                         </StackPanel>
                         <StackPanel x:Name="FileActions" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button Content="{Binding ActionText}" Command="{Binding ActionCommand}" FontSize="12" Padding="10,4" MinWidth="52" />
+                            <Button x:Name="VersionButton" Click="Versions_Click"
+                                    Style="{StaticResource TintedButton}" Padding="8,3" Margin="0,0,5,0"
+                                    ToolTip="展开版本历史" AutomationProperties.Name="展开版本历史">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding VersionLabel}" />
+                                    <TextBlock Text="&#xE70D;" Style="{StaticResource Glyph}" FontSize="9" Margin="5,0,0,0" />
+                                </StackPanel>
+                            </Button>
+                            <Button Content="{Binding ActionText}" Command="{Binding ActionCommand}" Style="{StaticResource TintedButton}" MinWidth="52" />
                             <Button Style="{StaticResource SmallAction}" Content="&#xE712;" ToolTip="文件操作"
                                     ContextMenu="{StaticResource FileMenu}" Click="ShowMenu_Click" Margin="2,0,0,0" />
                         </StackPanel>
                         <StackPanel x:Name="DownloadActions" Grid.Column="2" Orientation="Horizontal" Visibility="Collapsed">
                             <TextBlock Text="{Binding Progress, StringFormat={}{0:0}%}" Style="{StaticResource Secondary}" />
-                            <Button Command="{Binding CancelDownloadCommand}" Content="&#xE711;" ToolTip="取消下载" Style="{StaticResource SmallAction}" />
+                            <Button Command="{Binding CancelDownloadCommand}" Content="&#xE769;" ToolTip="暂停下载" Style="{StaticResource SmallAction}" />
                         </StackPanel>
                     </Grid>
                 </StackPanel>
-            </Border>
+            </StackPanel>
             <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding VersionLabel}" Value="{x:Null}">
+                    <Setter TargetName="VersionButton" Property="Visibility" Value="Collapsed" />
+                </DataTrigger>
+                <Trigger Property="ItemsControl.AlternationIndex" Value="0">
+                    <Setter TargetName="FileSeparator" Property="Visibility" Value="Collapsed" />
+                </Trigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsLocal}" Value="False" />
+                        <Condition Binding="{Binding Thumbnail}" Value="{x:Null}" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter TargetName="ImageTarget" Property="Visibility" Value="Collapsed" />
+                </MultiDataTrigger>
                 <DataTrigger Binding="{Binding SourceUnavailable}" Value="True">
                     <Setter TargetName="ImageTarget" Property="Visibility" Value="Collapsed" />
                 </DataTrigger>
@@ -162,6 +183,7 @@
             <MenuItem Header="{Binding BatchActionLabel}" Click="DownloadAll_Click" InputGestureText="Ctrl+S"
                       Visibility="{Binding HasMultipleDownloads, Converter={StaticResource BoolToVis}}" />
             <MenuItem Header="{Binding FavoriteLabel}" Click="FavoriteMenuItem_Click" />
+            <MenuItem Header="多选" Click="SelectFromMenu_Click" />
             <MenuItem Header="查看上下文" InputGestureText="Ctrl+Enter" Click="ShowContext_Click"
                       Visibility="{Binding IsFilterResult, Converter={StaticResource BoolToVis}}" />
             <Separator />
@@ -169,33 +191,35 @@
         </ContextMenu>
 
         <DataTemplate DataType="{x:Type vm:MessageViewModel}">
-            <Border x:Name="MessageCard" Margin="18,4,16,4" Padding="14,10,12,13"
+            <Border x:Name="MessageCard" Margin="18,5,18,5" Padding="14,11,13,14"
                     Style="{StaticResource Surface}" ContextMenu="{StaticResource MessageMenu}">
-                <StackPanel>
+                <StackPanel x:Name="CardBody">
                     <DockPanel>
-                        <Button DockPanel.Dock="Right" Style="{StaticResource SmallAction}" Content="&#xE712;"
+                        <TextBlock x:Name="SelectMark" DockPanel.Dock="Right" Style="{StaticResource Glyph}" Visibility="Collapsed"
+                                   Text="&#xE739;" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="8,0,6,0" FontSize="18" />
+                        <Button x:Name="CardMenu" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" Content="&#xE712;"
                                 ContextMenu="{StaticResource MessageMenu}" ToolTip="更多操作" Click="ShowMenu_Click" />
                         <Button x:Name="Star" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" ToolTip="{Binding FavoriteLabel}" Content="&#xE734;"
                                 Command="{Binding DataContext.ToggleFavoriteCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" />
-                        <Button DockPanel.Dock="Right" Style="{StaticResource SmallAction}" ToolTip="复制全文" Content="&#xE8C8;"
+                        <Button x:Name="CardCopy" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" ToolTip="复制全文" Content="&#xE8C8;"
                                 Command="{Binding DataContext.CopyTextCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding Text}"
                                 Visibility="{Binding HasText, Converter={StaticResource BoolToVis}}" />
-                        <Border x:Name="SourceIcon" Width="26" Height="26" CornerRadius="7" Background="#1A00A68B" Margin="0,0,8,0">
-                            <TextBlock x:Name="DeviceGlyph" Style="{StaticResource Glyph}" Text="{Binding DeviceIcon}" Foreground="{DynamicResource SystemFillColorSuccessBrush}" FontSize="14" />
+                        <Border x:Name="SourceIcon" Width="30" Height="30" CornerRadius="10" Background="{StaticResource MintTint}" Margin="0,0,9,0">
+                            <TextBlock x:Name="DeviceGlyph" Style="{StaticResource Glyph}" Text="{Binding DeviceIcon}" Foreground="{DynamicResource SystemFillColorSuccessBrush}" FontSize="16" />
                         </Border>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                             <TextBlock x:Name="DeviceName" views:SearchHighlight.Value="{Binding DeviceName}"
                                        views:SearchHighlight.Query="{Binding DataContext.SearchText, RelativeSource={RelativeSource AncestorType=ListBox}}"
                                        VerticalAlignment="Center" MaxWidth="115"
-                                       FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" ToolTip="{Binding DeviceName}" />
+                                       FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis" ToolTip="{Binding DeviceName}" />
                             <TextBlock Grid.Column="1" Text="{Binding TimeText}" ToolTip="{Binding FullTime}" TextTrimming="CharacterEllipsis"
                                        Style="{StaticResource Secondary}" Margin="10,0,0,0" />
                         </Grid>
                     </DockPanel>
 
                     <DockPanel x:Name="TransferStatus" Margin="0,6,0,0">
-                        <Button DockPanel.Dock="Right" Content="{Binding RetryLabel}" FontSize="12" Padding="10,3"
+                        <Button DockPanel.Dock="Right" Content="{Binding RetryLabel}" Style="{StaticResource TintedButton}" Padding="11,3" MinHeight="26"
                                 Command="{Binding DataContext.RetryCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                 CommandParameter="{Binding Id}" Visibility="{Binding ShowRetry, Converter={StaticResource BoolToVis}}" />
                         <Button DockPanel.Dock="Right" Content="检查设置" Click="SettingsTitleButton_Click"
@@ -226,6 +250,7 @@
                                 <MenuItem Header="{Binding BatchActionLabel}" Click="DownloadAll_Click" InputGestureText="Ctrl+S"
                                           Visibility="{Binding HasMultipleDownloads, Converter={StaticResource BoolToVis}}" />
                                 <MenuItem Header="{Binding FavoriteLabel}" Click="FavoriteMenuItem_Click" />
+                                <MenuItem Header="多选" Click="SelectFromMenu_Click" />
                                 <MenuItem Header="查看上下文" Click="ShowContext_Click"
                                           Visibility="{Binding IsFilterResult, Converter={StaticResource BoolToVis}}" />
                                 <Separator />
@@ -242,7 +267,23 @@
                             <TextBlock x:Name="ExpandIcon" Text="&#xE70D;" Style="{StaticResource Glyph}" FontSize="10" Margin="6,0,0,0" />
                         </StackPanel>
                     </Button>
-                    <ItemsControl ItemsSource="{Binding Files}" />
+                    <ItemsControl ItemsSource="{Binding Files}" AlternationCount="{Binding Files.Count}">
+                        <ItemsControl.Template>
+                            <ControlTemplate TargetType="ItemsControl">
+                                <Border x:Name="FileGroup" Margin="0,10,0,0" CornerRadius="12"
+                                        Background="{DynamicResource SubtleFillColorSecondaryBrush}">
+                                    <Border CornerRadius="12" Background="#050073FF">
+                                        <ItemsPresenter />
+                                    </Border>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="HasItems" Value="False">
+                                        <Setter TargetName="FileGroup" Property="Visibility" Value="Collapsed" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </ItemsControl.Template>
+                    </ItemsControl>
                 </StackPanel>
             </Border>
             <DataTemplate.Triggers>
@@ -252,8 +293,25 @@
                 <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
                     <Setter TargetName="MessageCard" Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
                 </DataTrigger>
+                <DataTrigger Binding="{Binding SelectionMode, RelativeSource={RelativeSource AncestorType=ListBox}}" Value="Multiple">
+                    <Setter TargetName="CardBody" Property="IsHitTestVisible" Value="False" />
+                    <Setter TargetName="MessageCard" Property="ContextMenu" Value="{x:Null}" />
+                    <Setter TargetName="CardMenu" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="CardCopy" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="Star" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="SelectMark" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding SelectionMode, RelativeSource={RelativeSource AncestorType=ListBox}}" Value="Multiple" />
+                        <Condition Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter TargetName="SelectMark" Property="Text" Value="&#xE73A;" />
+                    <Setter TargetName="SelectMark" Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+                    <Setter TargetName="MessageCard" Property="Background" Value="{StaticResource BlueTint}" />
+                </MultiDataTrigger>
                 <DataTrigger Binding="{Binding IsOutgoing}" Value="True">
-                    <Setter TargetName="SourceIcon" Property="Background" Value="#1A4384FF" />
+                    <Setter TargetName="SourceIcon" Property="Background" Value="{StaticResource BlueTint}" />
                     <Setter TargetName="DeviceGlyph" Property="Foreground" Value="{DynamicResource AccentFillColorDefaultBrush}" />
                 </DataTrigger>
                 <DataTrigger Binding="{Binding IsFavorite}" Value="True">
@@ -270,15 +328,18 @@
     <Border x:Name="RootBorder" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" CornerRadius="8">
         <DockPanel Background="{StaticResource WindowTint}">
             <DockPanel DockPanel.Dock="Top" Height="42">
-                <Image Source="pack://application:,,,/MiniDrop.Windows;component/app.ico" Width="20" Height="20"
-                       Margin="20,0,9,0" RenderOptions.BitmapScalingMode="HighQuality" />
+                <Image Source="pack://application:,,,/MiniDrop.Windows;component/app.ico" Width="22" Height="22"
+                       Margin="19,0,9,0" RenderOptions.BitmapScalingMode="HighQuality" />
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Top">
-                    <StackPanel Orientation="Horizontal" WindowChrome.IsHitTestVisibleInChrome="True" Margin="0,4,4,0">
-                        <Button x:Name="PinButton" Click="Pin_Click" Content="&#xE718;" ToolTip="窗口置顶" Style="{StaticResource IconButton}" />
-                        <Button Click="Downloads_Click" Content="&#xE8B7;" ToolTip="打开下载目录 (Ctrl+J)" Style="{StaticResource IconButton}" />
-                        <Button Click="SettingsTitleButton_Click" Content="&#xE713;" ToolTip="设置 (Ctrl+,)" Style="{StaticResource IconButton}" />
-                        <Border Width="1" Height="15" Margin="9,0,4,0" Background="{DynamicResource ControlStrokeColorSecondaryBrush}" />
-                    </StackPanel>
+                    <Border CornerRadius="12" Background="{DynamicResource ControlFillColorDefaultBrush}" Margin="0,5,10,0"
+                            Padding="3,0" WindowChrome.IsHitTestVisibleInChrome="True">
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="PinButton" Click="Pin_Click" Content="&#xE718;" ToolTip="窗口置顶" Style="{StaticResource IconButton}" />
+                            <Button x:Name="LanButton" Click="Lan_Click" Content="&#xE772;" ToolTip="局域网直传 (Ctrl+L)" AutomationProperties.Name="局域网直传" Style="{StaticResource IconButton}" />
+                            <Button Click="Downloads_Click" Content="&#xE8B7;" ToolTip="打开下载目录 (Ctrl+J)" Style="{StaticResource IconButton}" />
+                            <Button Click="SettingsTitleButton_Click" Content="&#xE713;" ToolTip="设置 (Ctrl+,)" Style="{StaticResource IconButton}" />
+                        </StackPanel>
+                    </Border>
                     <Button Style="{StaticResource CaptionButton}" Content="&#xE921;" Click="MinimizeButton_Click" ToolTip="最小化" />
                     <Button Style="{StaticResource CaptionButton}" x:Name="MaxRestoreButton" Content="&#xE922;" Click="MaximizeButton_Click" ToolTip="最大化" />
                     <Button Style="{StaticResource CloseCaptionButton}" Click="CloseButton_Click" ToolTip="隐藏到托盘 (Esc)" />
@@ -293,21 +354,20 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
-            <StackPanel Margin="20,8,20,6">
+            <StackPanel Margin="18,10,18,7">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="投递箱" FontSize="25" FontWeight="SemiBold" VerticalAlignment="Center" />
-                    <Border Grid.Column="1" Height="34" CornerRadius="5" Margin="14,0,8,0"
-                            Background="{DynamicResource ControlFillColorDefaultBrush}" BorderThickness="1"
-                            BorderBrush="{DynamicResource TextControlElevationBorderBrush}">
+                    <TextBlock Text="投递箱" FontSize="26" FontWeight="Bold" VerticalAlignment="Center" />
+                    <Border Grid.Column="1" Height="37" CornerRadius="12" Margin="16,0,8,0"
+                            Style="{StaticResource EditorSurface}">
                         <Grid>
-                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE721;" HorizontalAlignment="Left" Margin="10,0,0,0"
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE721;" HorizontalAlignment="Left" Margin="12,0,0,0"
                                        FontSize="14" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                             <TextBlock Style="{StaticResource Placeholder}" Tag="{Binding ElementName=SearchBox}" FontSize="13"
-                                       Text="搜索本地投递" Margin="32,0,30,0" TextTrimming="CharacterEllipsis" />
-                            <TextBox x:Name="SearchBox" Style="{StaticResource BorderlessInput}" Margin="30,0,30,0" Padding="0" FontSize="13"
+                                       Text="搜索本地投递" Margin="36,0,30,0" TextTrimming="CharacterEllipsis" />
+                            <TextBox x:Name="SearchBox" Style="{StaticResource BorderlessInput}" Padding="34,0,32,0" FontSize="13"
                                      VerticalContentAlignment="Center" AutomationProperties.Name="搜索正文、文件名或设备"
                                      ToolTip="搜索本地正文、文件名或设备 (Ctrl+F)" PreviewKeyDown="SearchBox_PreviewKeyDown"
                                      Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged, Delay=180}" />
@@ -320,19 +380,43 @@
                                     </Style>
                                 </Button.Style>
                             </Button>
-                            <Border VerticalAlignment="Bottom" Height="2" CornerRadius="1" Background="{DynamicResource AccentFillColorDefaultBrush}"
-                                    Visibility="{Binding IsKeyboardFocusWithin, ElementName=SearchBox, Converter={StaticResource BoolToVis}}" />
+                            <Border x:Name="SearchShortcut" HorizontalAlignment="Right" Margin="0,0,9,0" CornerRadius="5"
+                                    Background="{DynamicResource SubtleFillColorSecondaryBrush}" Padding="6,2" VerticalAlignment="Center"
+                                    IsHitTestVisible="False">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Visibility" Value="Collapsed" />
+                                        <Style.Triggers>
+                                            <MultiDataTrigger>
+                                                <MultiDataTrigger.Conditions>
+                                                    <Condition Binding="{Binding Text, ElementName=SearchBox}" Value="" />
+                                                    <Condition Binding="{Binding IsKeyboardFocused, ElementName=SearchBox}" Value="False" />
+                                                </MultiDataTrigger.Conditions>
+                                                <Setter Property="Visibility" Value="Visible" />
+                                            </MultiDataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock Text="Ctrl+F" FontSize="11" Style="{StaticResource Secondary}" />
+                            </Border>
                         </Grid>
                     </Border>
-                    <Button Grid.Column="2" Command="{Binding RefreshAsyncCommand}" Height="34" Padding="11,4" ToolTip="从 WebDAV 刷新 (F5)">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE72C;" FontSize="14" />
-                            <TextBlock Text="刷新" FontSize="13" Margin="7,0,0,0" />
-                        </StackPanel>
-                    </Button>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                        <Button x:Name="SelectModeButton" Style="{StaticResource ActionButton}" Height="37" Width="37" Padding="0" Margin="0,0,6,0"
+                                ToolTip="多选投递 (Ctrl+单击)" AutomationProperties.Name="多选投递" Click="SelectMode_Click"
+                                IsEnabled="{Binding HasItems, ElementName=TimelineList}">
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE762;" FontSize="16" />
+                        </Button>
+                        <Button Style="{StaticResource ActionButton}" Command="{Binding RefreshAsyncCommand}" Height="37" Padding="12,4" ToolTip="从 WebDAV 刷新 (F5)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Glyph}" Text="&#xE72C;" FontSize="14" />
+                                <TextBlock Text="刷新" FontSize="13" Margin="7,0,0,0" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                 </Grid>
-                <DockPanel Margin="-6,10,-6,0">
-                    <Button DockPanel.Dock="Right" FontSize="12" Padding="6,4" Margin="0,0,0,4" Style="{StaticResource QuietButton}"
+                <DockPanel Margin="0,12,0,0">
+                    <Button DockPanel.Dock="Right" FontSize="12" Width="74" Padding="2,4" Margin="6,0,0,0" Style="{StaticResource QuietButton}"
                             Foreground="{DynamicResource TextFillColorSecondaryBrush}" Command="{Binding LoadOlderAsyncCommand}"
                             Visibility="{Binding ShowLoadOlder, Converter={StaticResource BoolToVis}}">
                         <StackPanel Orientation="Horizontal">
@@ -344,7 +428,14 @@
                              Background="Transparent" BorderThickness="0" Padding="0" ItemContainerStyle="{StaticResource FilterTab}"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
                              AutomationProperties.Name="投递分类">
-                        <ListBox.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                        <ListBox.Template>
+                            <ControlTemplate TargetType="ListBox">
+                                <Border Background="{StaticResource SegmentTrack}" CornerRadius="12" Padding="2,3">
+                                    <ItemsPresenter />
+                                </Border>
+                            </ControlTemplate>
+                        </ListBox.Template>
+                        <ListBox.ItemsPanel><ItemsPanelTemplate><UniformGrid Rows="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
                         <ListBoxItem Content="全部" Tag="{x:Static db:TimelineFilter.All}" />
                         <ListBoxItem Content="文字" Tag="{x:Static db:TimelineFilter.Text}" ToolTip="含有文字的投递" />
                         <ListBoxItem Content="文件" Tag="{x:Static db:TimelineFilter.Files}" ToolTip="含有附件的投递" />
@@ -360,8 +451,7 @@
                         </ListBoxItem>
                     </ListBox>
                 </DockPanel>
-                <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
-                <Border x:Name="SyncNotice" Margin="0,8,0,0" CornerRadius="6" Padding="10,5,4,5">
+                <Border x:Name="SyncNotice" Margin="0,9,0,0" CornerRadius="12" Padding="10,5,4,5">
                     <Border.Style>
                         <Style TargetType="Border" BasedOn="{StaticResource Surface}">
                             <Style.Triggers>
@@ -376,7 +466,7 @@
                                    Foreground="{DynamicResource SystemFillColorCautionBrush}" />
                         <Button x:Name="DismissSync" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" Content="&#xE711;" ToolTip="关闭提示"
                                 AutomationProperties.Name="关闭同步提示" Click="DismissSyncIssue_Click" />
-                        <Button x:Name="SyncAction" DockPanel.Dock="Right" Content="{Binding SyncIssue.ActionText}"
+                        <Button x:Name="SyncAction" Style="{StaticResource TintedButton}" DockPanel.Dock="Right" Content="{Binding SyncIssue.ActionText}"
                                 Click="ResolveSyncIssue_Click" Margin="6,0" Padding="8,3" FontSize="12" MinHeight="26" />
                         <TextBlock Text="{Binding SyncIssue.Hint}" TextWrapping="Wrap" FontSize="13" VerticalAlignment="Center"
                                    AutomationProperties.LiveSetting="Polite" />
@@ -395,6 +485,7 @@
                          VirtualizingPanel.ScrollUnit="Pixel" VirtualizingPanel.CacheLength="1" VirtualizingPanel.VirtualizationMode="Recycling"
                          ScrollViewer.ScrollChanged="TimelineList_ScrollChanged" PreviewMouseWheel="TimelineList_PreviewMouseWheel"
                          PreviewMouseDown="TimelineList_PreviewMouseDown" PreviewKeyDown="TimelineList_PreviewKeyDown"
+                         SelectionChanged="TimelineList_SelectionChanged"
                          ScrollViewer.IsDeferredScrollingEnabled="False">
                     <ListBox.ItemContainerStyle>
                         <Style TargetType="ListBoxItem">
@@ -435,7 +526,7 @@
                                TextAlignment="Center" TextWrapping="Wrap" HorizontalAlignment="Center" Margin="0,6,0,0" />
                     <Button x:Name="EmptyAction" HorizontalAlignment="Center" Margin="0,16,0,0" Padding="18,5" Click="EmptyAction_Click">
                         <Button.Style>
-                            <Style TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
+                            <Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
                                 <Setter Property="Content" Value="选择文件" />
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding ShowUnconfigured}" Value="True"><Setter Property="Content" Value="打开设置" /></DataTrigger>
@@ -446,7 +537,7 @@
                     </Button>
                 </StackPanel>
                 <Button x:Name="BackToTop" Visibility="Collapsed" Click="BackToTop_Click" VerticalAlignment="Bottom"
-                        HorizontalAlignment="Center" Margin="0,0,0,12" Padding="14,6" Style="{DynamicResource AccentButtonStyle}">
+                        HorizontalAlignment="Center" Margin="0,0,0,12" Padding="14,6" Style="{StaticResource PrimaryButton}">
                     <Button.Effect>
                         <DropShadowEffect BlurRadius="9" Direction="270" ShadowDepth="2" Opacity="0.18" />
                     </Button.Effect>
@@ -457,7 +548,46 @@
                 </Button>
             </Grid>
 
-            <Border Grid.Row="2" Margin="18,10,18,0" Style="{StaticResource Surface}" Background="{DynamicResource LayerFillColorAltBrush}">
+            <Border Grid.Row="2" x:Name="SelectionPanel" Margin="18,10,18,0" CornerRadius="18" Style="{StaticResource EditorSurface}"
+                    Visibility="Collapsed" Padding="8,5,8,8">
+                <StackPanel>
+                    <DockPanel Margin="5,0,0,4">
+                        <Button x:Name="EndSelection" DockPanel.Dock="Right" Style="{StaticResource TintedButton}" Padding="11,3"
+                                Content="完成" ToolTip="退出多选 (Esc)" Click="SelectMode_Click" />
+                        <Button x:Name="SelectAllCards" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="9,3" Margin="0,0,4,0"
+                                Content="全选" ToolTip="全选已加载的投递 (Ctrl+A)" Click="SelectAll_Click" />
+                        <TextBlock x:Name="SelectionSummary" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite" />
+                    </DockPanel>
+                    <UniformGrid Columns="5">
+                        <UniformGrid.Resources>
+                            <Style TargetType="Button" BasedOn="{StaticResource QuietButton}">
+                                <Setter Property="Padding" Value="1,5" />
+                                <Setter Property="FontSize" Value="12" />
+                                <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+                                <Setter Property="ContentTemplate">
+                                    <Setter.Value>
+                                        <DataTemplate>
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource AncestorType=Button}}" Style="{StaticResource Glyph}"
+                                                           FontSize="17" HorizontalAlignment="Center" Margin="0,0,0,5" />
+                                                <TextBlock Text="{Binding}" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </UniformGrid.Resources>
+                        <Button x:Name="SelectionCopy" Content="复制文字" Tag="&#xE8C8;" Click="SelectionCopy_Click" ToolTip="按列表顺序复制文字 (Ctrl+C)" />
+                        <Button x:Name="SelectionDownload" Content="下载" Tag="&#xE896;" Click="SelectionDownload_Click" ToolTip="下载已发布的附件 (Ctrl+S)" />
+                        <Button x:Name="SelectionFavorite" Content="收藏" Tag="&#xE734;" Click="SelectionFavorite_Click" ToolTip="收藏或取消收藏 (Ctrl+D)" />
+                        <Button x:Name="SelectionFiles" Content="复制文件" Tag="&#xE8B7;" Click="SelectionFiles_Click" ToolTip="复制所有附件，可粘贴分享 (Ctrl+Shift+C)" />
+                        <Button x:Name="SelectionDelete" Content="删除" Tag="&#xE74D;" Click="SelectionDelete_Click" ToolTip="删除所选投递 (Delete)"
+                                Foreground="{DynamicResource SystemFillColorCriticalBrush}" />
+                    </UniformGrid>
+                </StackPanel>
+            </Border>
+            <Border Grid.Row="2" x:Name="ComposerPanel" Margin="18,10,18,0" CornerRadius="18" Style="{StaticResource EditorSurface}">
                 <Grid>
                     <StackPanel Margin="11,10,11,10">
                         <StackPanel x:Name="DraftFiles">
@@ -484,7 +614,7 @@
                                 <ItemsControl x:Name="DraftList" ItemsSource="{Binding Attachments}">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
-                                            <Border Background="{DynamicResource SubtleFillColorSecondaryBrush}" CornerRadius="5" Margin="0,0,0,4" Padding="8,3,4,3">
+                                            <Border Background="{DynamicResource SubtleFillColorSecondaryBrush}" CornerRadius="10" Margin="0,0,0,4" Padding="8,3,4,3">
                                                 <DockPanel>
                                                     <Button DockPanel.Dock="Right" ToolTip="移除附件" Content="&#xE711;" FontSize="12" Style="{StaticResource SmallAction}"
                                                             Command="{Binding DataContext.RemoveAttachmentCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" />
@@ -528,22 +658,24 @@
                                      VerticalScrollBarVisibility="Auto" PreviewKeyDown="InputBox_PreviewKeyDown" AutomationProperties.Name="投递内容" />
                         </Grid>
                         <DockPanel Margin="4,4,2,0" Visibility="{Binding TextTooLong, Converter={StaticResource BoolToVis}}">
-                            <Button DockPanel.Dock="Right" Content="转为文本附件" Click="TextAsFile_Click"
+                            <Button DockPanel.Dock="Right" Content="转为文本附件" Click="TextAsFile_Click" Style="{StaticResource TintedButton}"
                                     FontSize="12" Padding="9,4" ToolTip="另存为 UTF-8 文本文件，保留原文和换行" />
                             <TextBlock Text="文字超过 100 KiB 上限" FontSize="12" VerticalAlignment="Center"
                                        Foreground="{DynamicResource SystemFillColorCriticalBrush}" />
                         </DockPanel>
-                        <DockPanel Margin="0,5,0,0">
-                            <Button DockPanel.Dock="Right" x:Name="SendButton" Command="{Binding SendCommand}" Style="{DynamicResource AccentButtonStyle}"
-                                    Padding="16,5" Height="34" MinWidth="88" ToolTip="发送">
+                        <Border Background="{DynamicResource DividerStrokeColorDefaultBrush}" Height="1" Margin="5,3,5,0" />
+                        <DockPanel Margin="0,8,0,0">
+                            <Button DockPanel.Dock="Right" x:Name="SendButton" Command="{Binding SendCommand}" Style="{StaticResource PrimaryButton}"
+                                    Padding="16,5" Height="35" MinWidth="88" ToolTip="发送">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="发送" FontSize="14" />
-                                    <TextBlock Style="{StaticResource Glyph}" Text="&#xE724;" Margin="8,0,0,0" FontSize="15" />
+                                    <TextBlock Style="{StaticResource Glyph}" Text="&#xE74A;" Margin="8,0,0,0" FontSize="14" />
                                 </StackPanel>
                             </Button>
                             <Button DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Click="AddFilesButton_Click" ToolTip="添加文件 (Ctrl+O)" Padding="6,5">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE723;" Style="{StaticResource Glyph}" FontSize="16" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE723;" Style="{StaticResource Glyph}" FontSize="16" Margin="0,0,7,0"
+                                               Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}" />
                                     <TextBlock Text="添加文件" />
                                 </StackPanel>
                             </Button>
@@ -554,9 +686,6 @@
                                        HorizontalAlignment="Right" Margin="4,0,12,0" TextTrimming="CharacterEllipsis" />
                         </DockPanel>
                     </StackPanel>
-                    <Border VerticalAlignment="Bottom" Height="2" Margin="4,0" CornerRadius="1"
-                            Background="{DynamicResource AccentFillColorDefaultBrush}"
-                            Visibility="{Binding IsKeyboardFocusWithin, ElementName=InputBox, Converter={StaticResource BoolToVis}}" />
                 </Grid>
             </Border>
             <DockPanel Grid.Row="3" Height="33" Margin="21,0">
@@ -568,13 +697,17 @@
             </DockPanel>
 
             <Border Grid.RowSpan="3" x:Name="DropOverlay" Visibility="Collapsed" IsHitTestVisible="False"
-                    BorderThickness="2" BorderBrush="{DynamicResource AccentFillColorDefaultBrush}" CornerRadius="10"
-                    Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="16,0">
-                <StackPanel VerticalAlignment="Center">
-                    <TextBlock Style="{StaticResource Glyph}" Text="&#xE898;" FontSize="42" Foreground="{DynamicResource AccentFillColorDefaultBrush}" />
-                    <TextBlock x:Name="DropHint" Text="松开以添加附件" FontSize="19" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,18,0,6" />
-                    <TextBlock Style="{StaticResource Secondary}" Text="确认内容后再发送" HorizontalAlignment="Center" />
-                </StackPanel>
+                    Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+                <Border Background="{StaticResource WindowTint}" Margin="18,8,18,0" CornerRadius="18"
+                        BorderThickness="2" BorderBrush="{DynamicResource AccentFillColorDefaultBrush}">
+                    <StackPanel VerticalAlignment="Center">
+                        <Border Style="{StaticResource Surface}" Width="68" Height="68">
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE898;" FontSize="32" Foreground="{DynamicResource AccentFillColorDefaultBrush}" />
+                        </Border>
+                        <TextBlock x:Name="DropHint" Text="松开以添加附件" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,16,0,6" />
+                        <TextBlock Style="{StaticResource Secondary}" FontSize="13" Text="确认内容后再发送" HorizontalAlignment="Center" />
+                    </StackPanel>
+                </Border>
             </Border>
             </Grid>
         </DockPanel>

@@ -357,9 +357,10 @@ public sealed class SyncCoordinator(
 
         var allDeleted = true;
         foreach (var f in parsed.Message.Files)
+        foreach (var path in RemotePaths.FileParts(f.Id, f.Size, f.ChunkSize))
         {
             ct.ThrowIfCancellationRequested();
-            var del = await client.DeleteAsync(RemotePaths.FilePath(f.Id)).ConfigureAwait(false);
+            var del = await client.DeleteAsync(path).ConfigureAwait(false);
             if (!del.Ok)
                 allDeleted = false;
         }
@@ -375,7 +376,7 @@ public sealed class SyncCoordinator(
     {
         var files = _files.GetByMessage(id);
         db.Write(tx => _messages.DeleteCascade(tx, id));
-        foreach (var f in files) DownloadService.RemoveUnchangedCopy(f);
+        foreach (var f in files) DownloadService.RemoveUnchangedCopy(f, options().DownloadDir);
     }
 
     /// <summary>对选中项 GET 缺失 JSON：跳过本地已有与 quarantine；结果入库。</summary>
@@ -439,7 +440,8 @@ public sealed class SyncCoordinator(
             {
                 _files.Insert(tx, new FileRow(
                     f.Id, m.Id, idx++, f.Name, f.Size, f.Mime, f.Sha256,
-                    Direction.In, null, null, null, FileStates.Remote));
+                    Direction.In, null, null, null, FileStates.Remote,
+                    VersionRoot: f.VersionRoot, VersionNumber: f.VersionNumber, ChunkSize: f.ChunkSize));
             }
         });
     }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -31,17 +32,19 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.minidrop.app.MiniDropApp
 import com.minidrop.app.core.RemotePaths
 import com.minidrop.app.data.AppTheme
@@ -68,18 +71,33 @@ class SettingsActivity : ComponentActivity() {
 @Composable
 private fun SettingsSection(icon: ImageVector, title: String, content: @Composable ColumnScope.() -> Unit) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                Box(Modifier.size(31.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center) {
+                    Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                }
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(start = 10.dp))
             }
             content()
         }
+    }
+}
+
+@Composable
+private fun SettingsToggle(title: String, detail: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Switch, change).heightIn(min = 54.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
@@ -109,6 +127,8 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
     var deviceName by rememberSaveable { mutableStateOf(original.deviceName) }
     var maxFileMb by rememberSaveable { mutableStateOf((original.maxFileBytes / (1024 * 1024)).toString()) }
     var downloadTree by rememberSaveable { mutableStateOf(original.downloadTreeUri) }
+    var useSystemProxy by rememberSaveable { mutableStateOf(original.useSystemProxy) }
+    var autoSendPhotos by rememberSaveable { mutableStateOf(original.autoSendPhotos) }
     var status by remember { mutableStateOf("") }
     var error by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -153,7 +173,7 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
         val connectionChanged = datasetChanged || credential != originalPassword
         if (connectionChanged) {
             status = "正在测试连接…"
-            testConnection(normalized, account.trim(), credential)?.let {
+            testConnection(normalized, account.trim(), credential, useSystemProxy)?.let {
                 page = 0
                 return@runAction fail(it)
             }
@@ -166,7 +186,8 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
                 }
             }
             app.settings.save(normalized, account.trim(), deviceName.trim(), mb * 1024 * 1024,
-                original.notifyOnSend, downloadTree, password.takeIf { it.isNotBlank() }, theme)
+                original.notifyOnSend, downloadTree, password.takeIf { it.isNotBlank() }, theme,
+                useSystemProxy = useSystemProxy, autoSendPhotos = autoSendPhotos)
         }
         if (switching) {
             if (!app.switchDataset { persist() }) return@runAction fail("请等待同步和传输完成后再切换账号")
@@ -179,20 +200,20 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
 
     BackHandler(enabled = busy) { }
     Scaffold(
-        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+        containerColor = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground,
+        modifier = Modifier.fillMaxSize().miniDropBackground()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
             .wrapContentWidth().widthIn(max = 680.dp).imePadding(),
         topBar = {
-            Column {
-                TopAppBar(
-                    title = { Text("设置", fontWeight = FontWeight.SemiBold) },
-                    navigationIcon = {
-                        IconButton(onClick = onFinish, enabled = !busy) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                )
-                MiniDropTabs(listOf("连接", "偏好设置", "数据维护"), page, enabled = !busy) {
+            Column(Modifier.statusBarsPadding()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    ToolbarButton(Icons.AutoMirrored.Filled.ArrowBack, "返回", !busy, onFinish)
+                    Text("设置", Modifier.padding(start = 6.dp), fontWeight = FontWeight.Bold, fontSize = 24.sp)
+                }
+                val tabs = if (LocalDensity.current.fontScale > 1.3f) listOf("连接", "偏好", "维护")
+                    else listOf("连接", "偏好设置", "数据维护")
+                MiniDropTabs(tabs, page, enabled = !busy) {
                     if (it != page) {
                         focus.clearFocus()
                         reveal = false
@@ -203,33 +224,34 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
             }
         },
         bottomBar = {
-            Surface {
-                Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
-                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
+            Surface(Modifier.navigationBarsPadding().padding(horizontal = 14.dp, vertical = 9.dp),
+                shape = MaterialTheme.shapes.large, shadowElevation = 3.dp) {
+                Column(Modifier.fillMaxWidth()) {
+                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (status.isNotBlank()) Text(status, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(7.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (page == 0) OutlinedButton(
-                            enabled = !busy, shape = RoundedCornerShape(7.dp), modifier = Modifier.weight(1f),
+                            enabled = !busy, shape = RoundedCornerShape(14.dp), modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             onClick = {
                                 runAction("正在测试连接…") {
-                                    val problem = testConnection(normalized, account.trim(), credential)
+                                    val problem = testConnection(normalized, account.trim(), credential, useSystemProxy)
                                     if (problem == null) status = "连接成功" else fail(problem)
                                 }
                             },
                         ) { Text("测试连接") }
                         else OutlinedButton(onClick = onFinish, enabled = !busy,
-                            shape = RoundedCornerShape(7.dp), modifier = Modifier.weight(1f)) { Text("取消") }
-                        Button(enabled = !busy, shape = RoundedCornerShape(7.dp), modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp), modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("取消") }
+                        Button(enabled = !busy, shape = RoundedCornerShape(14.dp), modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                             onClick = { if (switching) confirmSwitch = true else save() }) { Text("保存") }
                     }
                 }
             }
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(12.dp),
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(horizontal = 14.dp, vertical = 13.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (page == 0) SettingsSection(Icons.Filled.CloudQueue, "WebDAV 连接") {
                 Text("在需要同步的设备上使用同一个 HTTPS 目录。", style = MaterialTheme.typography.bodySmall,
@@ -255,6 +277,8 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
                     })
                 Text("坚果云用户可在网页版的「安全选项」中生成应用密码。", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SettingsToggle("使用系统代理", if (useSystemProxy) "WebDAV 使用系统的代理设置" else "直接连接 WebDAV",
+                    useSystemProxy, !busy) { useSystemProxy = it }
             }
             if (page == 1) SettingsSection(Icons.Filled.Palette, "外观") {
                 if (LocalDensity.current.fontScale > 1.3f) Column(Modifier.selectableGroup()) {
@@ -267,16 +291,10 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
                             Text(choice.label, modifier = Modifier.padding(start = 12.dp))
                         }
                     }
-                } else SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    AppTheme.entries.forEachIndexed { index, choice ->
-                        SegmentedButton(selected = choice == theme, enabled = !busy, onClick = { onTheme(choice) },
-                            shape = SegmentedButtonDefaults.itemShape(index, AppTheme.entries.size),
-                            icon = {},
-                        ) { Text(choice.label, style = MaterialTheme.typography.labelLarge) }
-                    }
-                }
+                } else MiniDropTabs(AppTheme.entries.map { it.label }, theme.ordinal, enabled = !busy,
+                    inset = 0.dp) { onTheme(AppTheme.entries[it]) }
             }
-            if (page == 1) SettingsSection(Icons.Filled.FolderOpen, "设备与下载") {
+            if (page == 1) SettingsSection(Icons.Filled.FolderOpen, "设备与文件") {
                 OutlinedTextField(deviceName, { deviceName = it.take(32) }, label = { Text("设备名称") },
                     modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !busy)
                 OutlinedTextField(maxFileMb, { maxFileMb = it.filter(Char::isDigit) },
@@ -291,6 +309,9 @@ private fun SettingsForm(app: MiniDropApp, theme: AppTheme, onTheme: (AppTheme) 
                     TextButton(onClick = { pickTree.launch(null) }, enabled = !busy) { Text("选择目录") }
                 }
                 if (downloadTree != null) TextButton(onClick = { downloadTree = null }, enabled = !busy) { Text("恢复应用私有目录") }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsToggle("拍照后自动发送", if (autoSendPhotos) "只发送刚拍的照片，保留现有草稿" else "拍照后先添加到草稿，可继续拍摄",
+                    autoSendPhotos, !busy) { autoSendPhotos = it }
             }
             if (page == 2) SettingsSection(Icons.Filled.Storage, "数据维护") {
                 Text("远端投递和附件保留 90 天，收藏也会到期。", style = MaterialTheme.typography.bodySmall,
@@ -347,10 +368,10 @@ internal fun directoryUrl(url: String) = (url.trim().trimEnd('/') + "/").toHttpU
     it.isHttps && it.query == null && it.fragment == null && it.username.isEmpty() && it.password.isEmpty()
 }
 
-private suspend fun testConnection(url: String, account: String, password: String): String? {
+private suspend fun testConnection(url: String, account: String, password: String, useSystemProxy: Boolean): String? {
     if (directoryUrl(url) == null) return "请填写有效的 HTTPS 目录地址"
     if (account.isBlank() || password.isBlank()) return "请填写账号和应用密码"
-    val client = WebDavClient(url, account, { password }, timeoutSeconds = 15)
+    val client = WebDavClient(url, account, { password }, timeoutSeconds = 15, useSystemProxy = useSystemProxy)
     val (response, _) = client.propfindDir("")
     if (response.status == DavStatus.AUTH_ERROR) return "账号或应用密码不可用"
     if (!response.ok && response.status != DavStatus.NOT_FOUND) return "服务不可达，请检查地址和网络"

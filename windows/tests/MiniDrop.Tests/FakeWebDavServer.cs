@@ -26,6 +26,10 @@ public sealed class FakeWebDavServer : IDisposable
     public int? ForcePageSize { get; set; }
     public Func<Uri, string> PageLink { get; set; } = uri => uri.AbsoluteUri;
     public TimeSpan ResponseDelay { get; set; }
+    public string? LastRange { get; private set; }
+    public bool IgnoreRange { get; set; }
+    public bool InvalidRange { get; set; }
+    public int? InterruptAfter { get; set; }
 
     public FakeWebDavServer()
     {
@@ -115,7 +119,7 @@ public sealed class FakeWebDavServer : IDisposable
         var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         readCts.CancelAfter(TimeSpan.FromSeconds(15));
 
-        var (ok, method, rawPath, body) = await ReadRequestAsync(stream, readCts.Token).ConfigureAwait(false);
+        var (ok, method, rawPath, body, range) = await ReadRequestAsync(stream, readCts.Token).ConfigureAwait(false);
         if (!ok) return;
 
         var path = Uri.UnescapeDataString(rawPath.Split('?')[0]);
@@ -160,8 +164,15 @@ public sealed class FakeWebDavServer : IDisposable
                 else
                 {
                     var (found, content) = HandleGet(path);
-                    if (found) await RespondAsync(stream, 200, "", rawBytes: content).ConfigureAwait(false);
-                    else await RespondAsync(stream, 404, "").ConfigureAwait(false);
+                    LastRange = range;
+                    if (!found) await RespondAsync(stream, 404, "").ConfigureAwait(false);
+                    else if (!IgnoreRange && range is not null && int.TryParse(range[6..^1], out var start))
+                    {
+                        var end = content!.Length - 1;
+                        var header = $"bytes {(InvalidRange ? 0 : start)}-{end}/{content.Length}";
+                        await RespondAsync(stream, 206, "", rawBytes: content[start..], contentRange: header).ConfigureAwait(false);
+                    }
+                    else await RespondAsync(stream, 200, "", rawBytes: content, interrupt: InterruptAfter).ConfigureAwait(false);
                 }
                 break;
             }
@@ -196,7 +207,7 @@ public sealed class FakeWebDavServer : IDisposable
         }
     }
 
-    private static async Task<(bool Ok, string Method, string RawPath, byte[] Body)> ReadRequestAsync(
+    private static async Task<(bool Ok, string Method, string RawPath, byte[] Body, string? Range)> ReadRequestAsync(
         NetworkStream stream, CancellationToken ct)
     {
         var buffer = new MemoryStream();
@@ -221,9 +232,12 @@ public sealed class FakeWebDavServer : IDisposable
         var rawPath = requestLine[1];
 
         long contentLength = 0;
+        string? range = null;
         foreach (var line in lines.Skip(1))
         {
             var kv = line.Split(':', 2);
+            if (kv.Length == 2 && kv[0].Trim().Equals("Range", StringComparison.OrdinalIgnoreCase))
+                range = kv[1].Trim();
             if (kv.Length == 2 && kv[0].Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
                 long.TryParse(kv[1].Trim(), out contentLength);
         }
@@ -238,7 +252,7 @@ public sealed class FakeWebDavServer : IDisposable
             if (n == 0) return default;
             total += n;
         }
-        return (true, method, rawPath, body);
+        return (true, method, rawPath, body, range);
     }
 
     private static int IndexOfHeaderEnd(MemoryStream buffer)
@@ -344,7 +358,8 @@ public sealed class FakeWebDavServer : IDisposable
     }
 
     private static async Task RespondAsync(NetworkStream stream, int status, string body,
-        string contentType = "text/plain", long? retryAfter = null, byte[]? rawBytes = null)
+        string contentType = "text/plain", long? retryAfter = null, byte[]? rawBytes = null,
+        string? contentRange = null, int? interrupt = null)
     {
         var payload = rawBytes ?? Encoding.UTF8.GetBytes(body);
         var reason = status switch
@@ -359,11 +374,12 @@ public sealed class FakeWebDavServer : IDisposable
         sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(reason).Append("\r\n");
         sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
         sb.Append("Content-Length: ").Append(payload.Length).Append("\r\n");
+        if (contentRange != null) sb.Append("Content-Range: ").Append(contentRange).Append("\r\n");
         if (retryAfter is { } ra) sb.Append("Retry-After: ").Append(ra).Append("\r\n");
         sb.Append("Connection: close\r\n\r\n");
         await stream.WriteAsync(Encoding.ASCII.GetBytes(sb.ToString())).ConfigureAwait(false);
         if (status != 204 && payload.Length > 0)
-            await stream.WriteAsync(payload).ConfigureAwait(false);
+            await stream.WriteAsync(payload.AsMemory(0, Math.Min(interrupt ?? payload.Length, payload.Length))).ConfigureAwait(false);
         await stream.FlushAsync().ConfigureAwait(false);
     }
 

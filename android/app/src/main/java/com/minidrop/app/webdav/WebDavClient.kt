@@ -83,12 +83,13 @@ class WebDavClient(
     passwordProvider: () -> String?,
     timeoutSeconds: Long = 30,
     val gate: RequestGate = RequestGate(),
+    useSystemProxy: Boolean = false,
 ) {
     companion object {
         const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getlastmodified/><D:getcontentlength/></D:prop></D:propfind>"""
         const val SERVER_PAGE_SIZE = 750
-        private val transport = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).build()
+        private val transport = OkHttpClient()
 
         fun normalizeRootUrl(url: String): String {
             val t = url.trim()
@@ -99,6 +100,7 @@ class WebDavClient(
 
     private val root = normalizeRootUrl(rootUrl)
     private val http: OkHttpClient = transport.newBuilder()
+        .proxy(if (useSystemProxy) null else java.net.Proxy.NO_PROXY)
         .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
@@ -182,40 +184,38 @@ class WebDavClient(
         }
     }
 
-    /** 上传源文件流：同时计算 SHA-256，携带 Content-Length。 */
-    suspend fun putFile(relativePath: String, file: java.io.File, onProgress: (Long) -> Unit): Pair<DavResult, String?> =
-        gate.run("Put", true) {
-            var sha: String? = null
-            val result = try {
-                val body = object : RequestBody() {
-                    override fun contentType() = "application/octet-stream".toMediaType()
-                    override fun contentLength() = file.length()
-                    override fun writeTo(sink: okio.BufferedSink) {
-                        val digest = java.security.MessageDigest.getInstance("SHA-256")
-                        file.inputStream().use { input ->
-                            val buf = ByteArray(64 * 1024)
-                            var total = 0L
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                digest.update(buf, 0, n)
-                                sink.write(buf, 0, n)
-                                total += n
-                                onProgress(total)
-                            }
-                        }
-                        sha = digest.digest().joinToString("") { "%02x".format(it) }
-                    }
+    /** 从当前位置仅发送一块，输入流由上传任务持有。 */
+    suspend fun putFile(
+        relativePath: String, input: java.io.InputStream, length: Long, onProgress: (Long) -> Unit,
+    ): DavResult = gate.run("Put", true) {
+        val body = object : RequestBody() {
+            override fun contentType() = "application/octet-stream".toMediaType()
+            override fun contentLength() = length
+            override fun isOneShot() = true
+            override fun writeTo(sink: okio.BufferedSink) {
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (total < length) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), length - total).toInt())
+                    if (n < 0) throw java.io.EOFException()
+                    sink.write(buf, 0, n)
+                    total += n
+                    onProgress(total)
                 }
-                val req = Request.Builder().url(absoluteUri(relativePath)).put(body).build()
-                http.newCall(req).execute().use { resp -> classify(resp) }
+            }
+        }
+        val req = Request.Builder().url(absoluteUri(relativePath)).put(body).build()
+        val call = http.newCall(req)
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(Result.success(try {
+                call.execute().use { classify(it) }
             } catch (e: Exception) {
                 fromException(e)
-            }
-            result to sha
+            }))
         }
+    }
 
-    /** 读取已知对象，上限 maxBytes：超出停止并标记 TOO_LARGE。 */
     suspend fun getBytes(relativePath: String, maxBytes: Long = 2L * 1024 * 1024): Pair<DavResult, ByteArray?> =
         gate.run<Pair<DavResult, ByteArray?>>("GetMeta", false) {
             try {
@@ -245,35 +245,50 @@ class WebDavClient(
         }
 
     /** 流式下载到目标流（.part），带 SHA-256 计算与进度。 */
-    /** 两种下载目录共用同一条流。取消协程时立即中断阻塞中的读取。 */
+    /** Range 针对单个远端对象，写入位置和进度针对整个本地文件。 */
     suspend fun getToStream(
-        relativePath: String,
-        destination: java.io.OutputStream,
-        onProgress: (Long) -> Unit,
-    ): Pair<DavResult, String?> = gate.run("GetFile", false) {
-        val request = Request.Builder().url(absoluteUri(relativePath)).get().build()
-        val call = http.newCall(request)
+        relativePath: String, target: java.io.RandomAccessFile, start: Long, size: Long, onProgress: (Long) -> Unit,
+    ): DavResult = gate.run("GetFile", false) {
+        var offset = target.filePointer - start
+        val request = Request.Builder().url(absoluteUri(relativePath))
+        if (offset > 0) request.header("Range", "bytes=$offset-")
+        val call = http.newCall(request.build())
         suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
-            continuation.resumeWith(runCatching {
+            continuation.resumeWith(Result.success(try {
                 call.execute().use { response ->
-                    val status = classify(response)
-                    if (!status.ok) return@use status to null
-                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    if (response.code == 206) {
+                        val range = response.header("Content-Range")
+                        if (offset <= 0 || range != "bytes $offset-${size - 1}/$size")
+                            return@use DavResult(DavStatus.PROTOCOL_ERROR, 206)
+                    } else {
+                        val result = classify(response)
+                        if (!result.ok) return@use result
+                        if (offset > 0) {
+                            // 服务器忽略 Range，保留前面的完整块。
+                            target.setLength(start)
+                            target.seek(start)
+                            offset = 0
+                        }
+                    }
+                    val body = response.body ?: return@use DavResult(DavStatus.PROTOCOL_ERROR)
+                    if (body.contentLength() > size - offset) return@use DavResult(DavStatus.PROTOCOL_ERROR)
+                    val input = body.byteStream()
                     val buffer = ByteArray(64 * 1024)
-                    val input = response.body?.byteStream() ?: return@use DavResult(DavStatus.PROTOCOL_ERROR) to null
-                    var total = 0L
                     while (continuation.isActive) {
                         val n = input.read(buffer)
                         if (n <= 0) break
-                        total += n
-                        onProgress(total)
-                        destination.write(buffer, 0, n)
-                        digest.update(buffer, 0, n)
+                        if (n > size - offset) return@use DavResult(DavStatus.PROTOCOL_ERROR)
+                        target.write(buffer, 0, n)
+                        offset += n
+                        onProgress(start + offset)
                     }
-                    status to digest.digest().joinToString("") { "%02x".format(it) }
+                    if (offset == size) DavResult(DavStatus.SUCCESS, response.code)
+                    else DavResult(DavStatus.NETWORK_ERROR, response.code)
                 }
-            })
+            } catch (e: Exception) {
+                fromException(e)
+            }))
         }
     }
 

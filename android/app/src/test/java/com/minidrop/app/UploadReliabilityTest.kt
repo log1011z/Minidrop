@@ -3,6 +3,7 @@ package com.minidrop.app
 import android.app.Application
 import androidx.room.Room
 import com.minidrop.app.core.JobStates
+import com.minidrop.app.core.Limits
 import com.minidrop.app.core.MessageJson
 import com.minidrop.app.core.Ulid
 import com.minidrop.app.core.UlidClock
@@ -138,6 +139,79 @@ class UploadReliabilityTest {
         assertEquals(0L, waiting.bytesDone)
     }
 
+    @Test fun chunkedTransferRetriesOnlyMissingPartsAndPublishesWholeFileHash() = runBlocking {
+        val data = ByteArray(Limits.CHUNK_SIZE + 16384) { (it * 17).toByte() }
+        val file = source().apply { writeBytes(data) }
+        val sender = SendService(context, db, { 20000000L }, { UUID.randomUUID().toString() }, { "Android" }, {})
+        val id = (sender.enqueueFiles(listOf(StagedFile(file, "资料.bin")), null) as SendResult.Ok).messageId
+        val row = db.fileDao().getByMessage(id).single()
+        val client = WebDavClient("https://test.invalid/", "test", { "test" })
+        val prefix = "/files/${row.fileId}.part"
+        val objects = mutableMapOf<String, ByteArray>()
+        val requests = mutableListOf<String>()
+        var range: String? = null
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.encodedPath
+            requests.add("${request.method} $path")
+            var code = 201
+            var response = byteArrayOf()
+            val builder = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("test")
+            when (request.method) {
+                "PUT" -> {
+                    val buffer = Buffer()
+                    request.body!!.writeTo(buffer)
+                    if (path == prefix + "1" && requests.count { it == "PUT $path" } == 1) code = 503
+                    else objects[path] = buffer.readByteArray()
+                }
+                "GET" -> {
+                    val payload = objects.getValue(path)
+                    range = request.header("Range")
+                    if (range == null) {
+                        code = 200
+                        response = payload
+                    } else {
+                        code = 206
+                        val size = payload.size
+                        builder.header("Content-Range", "bytes 459-${size - 1}/$size")
+                        response = payload.copyOfRange(459, size)
+                    }
+                }
+                "DELETE" -> { objects.remove(path); code = 204 }
+            }
+            builder.code(code).body(response.toResponseBody()).build()
+        }.build()
+        WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.set(client, http)
+        UploadPump(db, { client }) { 20000000L }.drain()
+        assertEquals(Limits.CHUNK_SIZE.toLong(), db.fileDao().getById(row.fileId)!!.uploadedBytes)
+        assertEquals(Limits.CHUNK_SIZE.toLong(), db.jobDao().getById(id)!!.bytesDone)
+        assertTrue(objects.keys.none { it.endsWith(".json") })
+        db.jobDao().requeue(id, nowUtcString())
+        UploadPump(db, { client }) { 20000000L }.drain()
+        assertNull(db.jobDao().getById(id))
+        assertEquals(1, requests.count { it == "PUT ${prefix}0" })
+        assertEquals(2, requests.count { it == "PUT ${prefix}1" })
+        val json = objects.entries.single { it.key.endsWith(".json") }.value
+        val message = MessageJson.parse(json, id).message!!
+        assertEquals(Limits.CHUNK_SIZE, message.files.single().chunkSize)
+        val checksum = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+        assertEquals(checksum, message.files.single().sha256)
+        db.messageDao().delete(id)
+        val sync = SyncCoordinator(db, { client }) { 20000000L }
+        sync.insertIncoming(message)
+        val part = DownloadService.partialFile(context, row.fileId)
+        part.outputStream().use { it.write(data, 0, Limits.CHUNK_SIZE + 459) }
+        val downloads = DownloadService(context, db, { client })
+        val result = downloads.download(row.fileId) as DownloadService.Result.Ok
+        assertEquals("bytes=459-", range)
+        assertFalse(requests.contains("GET ${prefix}0"))
+        assertTrue(data.contentEquals(File(result.cachePath).readBytes()))
+        assertFalse(part.exists())
+        val delete = DeleteService(db, { client }, { UUID.randomUUID().toString() }, sync)
+        assertEquals(DeleteService.Result.Ok, delete.delete(id))
+        assertTrue(objects.keys.none { it.startsWith(prefix) })
+    }
+
     @Test fun pendingFailureNamesTheAffectedAttachmentAndResumesWithRestoredFile() = runBlocking {
         val first = source()
         val second = source()
@@ -183,6 +257,75 @@ class UploadReliabilityTest {
         db.jobDao().delete(id)
         assertTrue(db.messageDao().timelineFlow(5, "PENDING").first().isEmpty())
         assertNotNull(db.messageDao().getById(id))
+    }
+
+    @Test fun historySurvivesSyncAndRestoreIgnoresEditsAndIndependentNames() = runBlocking {
+        val objects = mutableMapOf<String, ByteArray>()
+        val client = WebDavClient("https://test.invalid/MiniDrop/", "test", { "test" })
+        val transport = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.encodedPath
+            if (request.method == "PUT") {
+                val buffer = Buffer()
+                request.body!!.writeTo(buffer)
+                objects[path] = buffer.readByteArray()
+            }
+            val get = request.method == "GET"
+            val code = if (!get) 201 else if (path in objects) 200 else 404
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("test")
+                .body((objects[path] ?: byteArrayOf()).toResponseBody()).build()
+        }.build()
+        WebDavClient::class.java.getDeclaredField("http").apply { isAccessible = true }.set(client, transport)
+        val pump = UploadPump(db, { client }, { 1024 })
+        val downloads = DownloadService(context, db, { client })
+        val files = db.fileDao()
+        fun attachment(value: Int) = StagedFile(source().apply { writeText(value.toString()) }, "报告.txt")
+        suspend fun publish(number: Int, parent: String? = null): com.minidrop.app.data.db.FileEntity {
+            val sent = send.enqueueFiles(listOf(attachment(number)), "改动 $number", parent) as SendResult.Ok
+            pump.drain()
+            assertNull(db.jobDao().getById(sent.messageId))
+            return files.getByMessage(sent.messageId).single()
+        }
+        val original = send.enqueueFiles(listOf(attachment(1), attachment(9)), null) as SendResult.Ok
+        val (v1, unrelated) = files.getByMessage(original.messageId)
+        assertTrue(send.enqueueFiles(listOf(attachment(2)), null, v1.fileId) is SendResult.Fail)
+        pump.drain()
+        val v2 = publish(2, v1.fileId)
+        val v3 = publish(3, v2.fileId)
+        assertEquals(1, files.versions(unrelated.fileId).size)
+        suspend fun visible() = db.messageDao().timelineFlow(10).first().flatMap { it.files }.map { it.fileId }.toSet()
+        assertEquals(setOf(v3.fileId, unrelated.fileId), visible())
+        val edited = File(v2.sourcePath!!).apply { writeText("本地编辑") }
+        val restored = downloads.restoreVersion(v2.fileId, send, 1024) as SendResult.Ok
+        val v4 = files.getByMessage(restored.messageId).single()
+        assertEquals("本地编辑", edited.readText())
+        assertEquals(v1.fileId, v4.versionRoot)
+        assertEquals("2", File(v4.sourcePath!!).readText())
+        assertEquals(JobStates.QUEUED, files.versions(v1.fileId).first().jobState)
+        assertEquals(setOf(v4.fileId, v3.fileId, unrelated.fileId), visible())
+        pump.drain()
+        assertEquals(setOf(v4.fileId, unrelated.fileId), visible())
+        assertEquals("2", objects["/MiniDrop/files/${v4.fileId}"]!!.decodeToString())
+        assertEquals("3", objects["/MiniDrop/files/${v3.fileId}"]!!.decodeToString())
+
+        // 从空数据库倒序导入，验证另一台设备仅靠消息即可重建版本历史。
+        val rows = files.observeVersions(v4.fileId).first()
+        assertEquals(listOf(4, 3, 2, 1), rows.map { it.file.versionNumber })
+        rows.forEach { db.messageDao().delete(it.file.messageId) }
+        val sync = SyncCoordinator(db, { client }) { 1024 }
+        for (row in rows) {
+            val id = row.file.messageId
+            val json = objects.entries.single { it.key.endsWith("/$id.json") }.value
+            sync.insertIncoming(MessageJson.parse(json, id).message!!)
+        }
+        assertEquals("从 v2 恢复", files.versions(v1.fileId).first().note)
+        assertEquals(setOf(v4.fileId, unrelated.fileId), visible())
+        db.messageDao().delete(v1.messageId)
+        assertEquals(listOf(4, 3, 2), files.versions(v2.fileId).map { it.file.versionNumber })
+        assertEquals(setOf(v4.fileId), visible())
+        objects.remove("/MiniDrop/files/${v2.fileId}")
+        assertTrue(downloads.restoreVersion(v2.fileId, send, 1024) is SendResult.Fail)
+        assertEquals(3, files.versions(v2.fileId).size)
     }
 
     @Test fun firstMultiFileUploadPublishesChecksums() = runBlocking { checkPublishedChecksums(false) }

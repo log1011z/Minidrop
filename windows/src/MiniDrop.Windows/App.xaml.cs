@@ -59,10 +59,11 @@ public partial class App : Application
         };
 
         // Determine ownership before opening or recovering the shared database.
+        var background = e.Args is [ShellShortcuts.BackgroundArgument];
         _singleInstance = new SingleInstance();
         if (!_singleInstance.IsFirstInstance())
         {
-            if (!await SingleInstance.TryForwardToFirstInstanceAsync(e.Args, null))
+            if (!background && !await SingleInstance.TryForwardToFirstInstanceAsync(e.Args, null))
                 MessageBox.Show(e.Args.Length == 0 ? "正在运行的 MiniDrop 没有响应，请稍后重试。"
                     : "未能把文件加入 MiniDrop，请打开 MiniDrop 后重试。", "MiniDrop",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -104,6 +105,7 @@ public partial class App : Application
                 RootUrl = WebDavClient.NormalizeRootUrl(s.RootUrl),
                 Account = s.Account,
                 PasswordProvider = () => password,
+                UseSystemProxy = s.UseSystemProxy,
             }, Gate);
         }
 
@@ -154,7 +156,8 @@ public partial class App : Application
         var window = new MainWindow(_mainVm) { App = this };
         window.UpdateSendShortcut(Settings.SendWithCtrlEnter);
         MainWindow = window;
-        SendToShortcut.Ensure();
+        ShellShortcuts.Ensure();
+        _pump.VersionPublished += () => Dispatcher.BeginInvoke(() => _mainVm.ReloadFromDb());
         _pump.UploadFailed += () => Dispatcher.BeginInvoke(() =>
         {
             _mainVm.StatusText = "有投递未能上传，请查看失败原因并重试";
@@ -171,11 +174,14 @@ public partial class App : Application
                 return files.Count == 0 || await _mainVm.SendFilesAsync(files, text);
             }));
 
-        if (e.Args.Length > 0)
+        if (background)
         {
-            await _mainVm.SendFilesAsync(e.Args, null);
+            // 创建窗口句柄以注册全局热键，不弹出主窗口。
+            window.GetHwnd();
+            if (!_tray.IsCreated) window.Show();
+            return;
         }
-
+        if (e.Args.Length > 0) await _mainVm.SendFilesAsync(e.Args, null);
         window.Show();
     }
 

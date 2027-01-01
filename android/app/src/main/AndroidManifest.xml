@@ -27,6 +27,12 @@
         </activity>
 
         <activity
+            android:name=".ui.LanActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:label="局域网直传" />
+
+        <activity
             android:name=".ui.SettingsActivity"
             android:exported="false"
             android:label="@string/settings" />

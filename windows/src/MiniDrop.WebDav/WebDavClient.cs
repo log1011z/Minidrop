@@ -27,7 +27,8 @@ public sealed class WebDavClient : IDisposable
         """;
 
     // 不同操作复用 TCP 连接，每个请求单独填入当前账号的凭据。
-    private static readonly HttpClientHandler Transport = new() { UseProxy = false, UseCookies = false };
+    private static readonly HttpClientHandler Direct = new() { UseProxy = false, UseCookies = false };
+    private static readonly HttpClientHandler SystemProxy = new() { UseProxy = true, UseCookies = false };
     private readonly WebDavOptions _options;
     private readonly HttpClient _http;
     private readonly HttpClient _uploadHttp;
@@ -39,8 +40,9 @@ public sealed class WebDavClient : IDisposable
     {
         _options = options;
         Gate = gate ?? new RequestGate();
-        _http = new HttpClient(Transport, disposeHandler: false) { Timeout = options.Timeout };
-        _uploadHttp = new HttpClient(Transport, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        var transport = options.UseSystemProxy ? SystemProxy : Direct;
+        _http = new HttpClient(transport, disposeHandler: false) { Timeout = options.Timeout };
+        _uploadHttp = new HttpClient(transport, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(options.UserAgent);
         _uploadHttp.DefaultRequestHeaders.UserAgent.ParseAdd(options.UserAgent);
     }
@@ -188,40 +190,59 @@ public sealed class WebDavClient : IDisposable
 
     /// <summary>流式下载到目标流（下载 .part 用），带实时字节上限、进度与取消。</summary>
     public async Task<DavResult> GetStreamAsync(string relativePath, Stream destination,
-        long maxBytes, IProgress<long>? progress, CancellationToken ct) => await Gate.RunAsync(RequestKind.GetFile, async () =>
+        long size, IProgress<long>? progress, CancellationToken ct, long partStart = 0) =>
+        await Gate.RunAsync(RequestKind.GetFile, async () =>
     {
         try
         {
+            var offset = destination.Position - partStart;
             using var req = new HttpRequestMessage(HttpMethod.Get, AbsoluteUri(relativePath));
+            if (offset > 0) req.Headers.Range = new RangeHeaderValue(offset, null);
             AddAuth(req);
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            var classified = Classify(resp, expectBody: true);
-            if (!classified.Ok)
-                return classified;
-            if (maxBytes < 0 || resp.Content.Headers.ContentLength is { } contentLength && contentLength > maxBytes)
+            if (resp.StatusCode == HttpStatusCode.PartialContent)
+            {
+                var range = resp.Content.Headers.ContentRange;
+                if (offset <= 0 || range?.Unit != "bytes" || range.From != offset || range.To != size - 1 || range.Length != size)
+                    return new DavResult(DavStatus.ProtocolError, 206, Detail: "invalid Content-Range");
+            }
+            else
+            {
+                var classified = Classify(resp, expectBody: true);
+                if (!classified.Ok) return classified;
+                if (offset > 0)
+                {
+                    // 服务端忽略 Range：仅重写当前对象，保留之前完整的块。
+                    destination.SetLength(partStart);
+                    destination.Position = partStart;
+                    offset = 0;
+                }
+            }
+            if (resp.Content.Headers.ContentLength is { } length && length > size - offset)
                 return new DavResult(DavStatus.ProtocolError, (int)resp.StatusCode, Detail: "response exceeds size limit");
 
             await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var chunk = new byte[64 * 1024];
-            long total = 0;
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var buffer = new byte[64 * 1024];
             var lastPercent = -1;
-            int n;
-            while ((n = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0)
+            while (true)
             {
-                if (n > maxBytes - total)
+                idle.CancelAfter(_options.Timeout);
+                var n = await stream.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
+                if (n == 0) break;
+                if (n > size - offset)
                     return new DavResult(DavStatus.ProtocolError, (int)resp.StatusCode, Detail: "response exceeds size limit");
-                await destination.WriteAsync(chunk.AsMemory(0, n), ct).ConfigureAwait(false);
-                total += n;
-                var percent = (int)(100d * total / Math.Max(1, maxBytes));
-                if (percent != lastPercent) progress?.Report(total);
+                await destination.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                offset += n;
+                var percent = (int)(offset * 100d / size);
+                if (percent != lastPercent) progress?.Report(partStart + offset);
                 lastPercent = percent;
             }
-            return DavResult.NewOk((int)resp.StatusCode);
+            return offset == size ? DavResult.NewOk((int)resp.StatusCode)
+                : new DavResult(DavStatus.NetworkError, (int)resp.StatusCode, Detail: "incomplete response");
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (IOException e) { return new DavResult(DavStatus.NetworkError, null, Detail: e.Message); }
         catch (Exception e) { return FromException(e); }
     }, ct).ConfigureAwait(false);
 

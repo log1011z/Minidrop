@@ -1,6 +1,8 @@
 {
   "schema_version_note": "manifest 列出全部消息夹具；invalid 项的 reason 必须与 docs/PROTOCOL.md §4.2 拒绝码一致",
   "valid": [
+    { "file": "valid_chunked_revision.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS" },
+    { "file": "valid_file_revision.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS" },
     { "file": "valid_text_only.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS" },
     { "file": "valid_with_file.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS" },
     { "file": "valid_multi_files.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS" },
@@ -11,6 +13,10 @@
     { "file": "valid_boundary_lengths.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS" }
   ],
   "invalid": [
+    { "file": "invalid_chunk_size.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "BAD_FILE_SIZE" },
+    { "file": "invalid_file_version_one.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "BAD_FILE_VERSION" },
+    { "file": "invalid_self_version_root.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "BAD_FILE_VERSION" },
+    { "file": "invalid_missing_version_root.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "BAD_FILE_VERSION" },
     { "file": "invalid_version_2.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "SCHEMA_VERSION" },
     { "file": "invalid_id_mismatch.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "ID_MISMATCH" },
     { "file": "invalid_bad_ulid.json", "filename_ulid": "01M1R44YMRABCDEFGHJKMNPQRS", "reason": "BAD_ULID" },

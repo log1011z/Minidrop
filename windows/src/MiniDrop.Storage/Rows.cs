@@ -27,7 +27,10 @@ public static class FileStates
 public sealed record FileRow(
     string FileId, string MessageId, int Idx, string Name, long Size,
     string? Mime, string? Sha256, Direction Dir, string? SourcePath,
-    long? SourceModifiedAt, string? CachePath, string State, long? CacheModifiedAt = null);
+    long? SourceModifiedAt, string? CachePath, string State, long? CacheModifiedAt = null,
+    string? VersionRoot = null, int VersionNumber = 1, int ChunkSize = 0, long UploadedBytes = 0);
+
+public sealed record FileVersionRow(FileRow File, string DeviceName, string CreatedAt, string? Note, string? JobState);
 
 public sealed record JobRow(
     string MessageId, JobState State, int Attempts, long? NextAttemptAt,
@@ -40,7 +43,8 @@ public sealed record RejectedRow(
 
 public enum TimelineFilter { All, Text, Files, Images, Favorites, Pending }
 
-public sealed record TimelineRow(MessageRow Message, JobRow? Job, bool IsFavorite = false);
+public sealed record TimelineRow(MessageRow Message, JobRow? Job, bool IsFavorite = false,
+    IReadOnlySet<string>? FoldedIds = null);
 
 internal static class Sql
 {

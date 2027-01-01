@@ -92,7 +92,7 @@ public partial class SettingsWindow : Window
                 _vm.TestResult = result.Error ?? "保存失败";
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException)
         {
             _vm.HasError = true;
             _vm.TestResult = "无法保存设置，请检查目录和凭据";
@@ -138,6 +138,8 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private string _deviceName = "";
     [ObservableProperty] private string _downloadDir = "";
     [ObservableProperty] private string _maxFileMb = "500";
+    [ObservableProperty] private bool _useSystemProxy;
+    [ObservableProperty] private bool _startWithWindows;
     [ObservableProperty] private bool _notifyOnSendSuccess = true;
     [ObservableProperty] private bool _notifyOnSendFailure = true;
     [ObservableProperty] private string _theme = "System";
@@ -174,6 +176,7 @@ public partial class SettingsViewModel : ObservableObject
         HasError = false;
     }
 
+    partial void OnUseSystemProxyChanged(bool value) => ClearResult();
     partial void OnAccountChanged(string value) => ConnectionEdited();
     partial void OnRootUrlChanged(string value) => ConnectionEdited();
     private void ConnectionEdited()
@@ -183,6 +186,7 @@ public partial class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(PasswordPlaceholder));
     }
 
+    private readonly string _startupPath;
     private readonly string _originalAccount;
     private readonly Uri? _originalRoot;
     private readonly string _originalPassword;
@@ -190,8 +194,10 @@ public partial class SettingsViewModel : ObservableObject
     private readonly Action<AppSettings> _saveSettings;
 
     public SettingsViewModel(Func<AppSettings>? loadSettings = null, Action<AppSettings>? saveSettings = null,
-        Func<string?>? loadPassword = null)
+        Func<string?>? loadPassword = null, string? startupPath = null)
     {
+        _startupPath = startupPath ?? ShellShortcuts.StartupPath;
+        StartWithWindows = File.Exists(_startupPath);
         _loadSettings = loadSettings ?? AppSettings.Load;
         _saveSettings = saveSettings ?? (settings => settings.Save());
         var s = _loadSettings();
@@ -200,6 +206,7 @@ public partial class SettingsViewModel : ObservableObject
         DeviceName = s.DeviceName;
         DownloadDir = s.DownloadDir;
         MaxFileMb = (s.MaxFileBytes / (1024 * 1024)).ToString();
+        UseSystemProxy = s.UseSystemProxy;
         NotifyOnSendSuccess = s.NotifyOnSendSuccess;
         NotifyOnSendFailure = s.NotifyOnSendFailure;
         Theme = s.Theme;
@@ -233,6 +240,7 @@ public partial class SettingsViewModel : ObservableObject
             using var dav = new WebDavClient(new WebDavOptions
             {
                 RootUrl = root.AbsoluteUri,
+                UseSystemProxy = UseSystemProxy,
                 Account = Account.Trim(),
                 PasswordProvider = () => password,
                 Timeout = TimeSpan.FromSeconds(15),
@@ -316,10 +324,12 @@ public partial class SettingsViewModel : ObservableObject
         s.MaxFileBytes = mb * 1024 * 1024;
         s.Theme = Theme;
         s.SendWithCtrlEnter = SendWithCtrlEnter;
+        s.UseSystemProxy = UseSystemProxy;
         s.NotifyOnSendFailure = NotifyOnSendFailure;
         s.NotifyOnSendSuccess = NotifyOnSendSuccess;
         void Save()
         {
+            if (StartWithWindows != File.Exists(_startupPath)) ShellShortcuts.SetStartup(_startupPath, StartWithWindows);
             if (password != _originalPassword) CredentialManager.Save(password);
             _saveSettings(s);
         }

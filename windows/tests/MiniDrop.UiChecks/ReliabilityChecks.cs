@@ -250,6 +250,12 @@ internal static class ReliabilityChecks
         filesVm.ReloadFromDb();
         var imageVm = filesVm.Timeline.Single(m => m.Id == imageMessageId).Files.Single();
         Check(imageVm.ActionText == "下载图片", "Remote image must offer download");
+        Directory.CreateDirectory(h.Options.DownloadDir);
+        var partial = Path.Combine(h.Options.DownloadDir, imageId + ".part");
+        File.WriteAllBytes(partial, png[..16]);
+        imageVm.RefreshState(h.Files.Get(imageId)!);
+        Check(imageVm.ActionText == "继续下载" && imageVm.StateText.Contains("已下载"),
+            "A partial download must expose Resume and show retained progress");
         Wait(filesVm.RunFileActionAsync(imageVm, "open"));
         Check(actions.Count == 3 && h.Files.Get(imageId)!.State == FileStates.Cached,
             "Downloading an image must cache it without opening a viewer");
@@ -297,6 +303,10 @@ internal static class ReliabilityChecks
             && h.Server.CountRequests($"GET /MiniDrop/files/{second}") == 1,
             "Cancelling a batch must stop the current download and skip remaining files");
         h.Server.ResponseDelay = TimeSpan.Zero;
+        var photo = filesVm.Timeline.Single(m => m.Id == imageMessageId);
+        Wait(filesVm.DownloadSelectionAsync([photo, batch], copy: true));
+        Check(copied.Count == 2 && copied.Last().SequenceEqual(photo.Files.Concat(batch.Files).Select(f => f.LocalPath)),
+            "Multi-card copy must preserve card and attachment order");
         h.Sync.DeleteLocalMessage(batchId);
         Check(File.ReadAllBytes(exportedPath).SequenceEqual(content), "Removing a message must not remove an exported copy");
         Wait(h.Pump.DrainAsync(CancellationToken.None));

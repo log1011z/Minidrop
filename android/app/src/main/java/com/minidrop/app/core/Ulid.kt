@@ -126,6 +126,13 @@ object RemotePaths {
     fun messagePath(month: String, id: String) = "items/$month/$id.json"
     fun tombstonePath(month: String, id: String) = "tombstones/$month/$id.json"
     fun filePath(fileId: String) = "files/$fileId"
+    fun partPath(id: String, offset: Long, chunkSize: Int) =
+        if (chunkSize == 0) filePath(id) else "${filePath(id)}.part${offset / chunkSize}"
+
+    fun fileParts(id: String, size: Long, chunkSize: Int) = sequence {
+        if (chunkSize == 0) yield(filePath(id))
+        else for (offset in 0L until size step chunkSize.toLong()) yield(partPath(id, offset, chunkSize))
+    }
     fun itemsMonthDir(month: String) = "items/$month"
     fun tombstonesMonthDir(month: String) = "tombstones/$month"
     const val ITEMS_ROOT = "items"

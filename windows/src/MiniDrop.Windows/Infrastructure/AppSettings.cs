@@ -14,6 +14,7 @@ public sealed class AppSettings
     public long MaxFileBytes { get; set; } = MiniDrop.Domain.Limits.DefaultMaxFileBytes;
     public string Theme { get; set; } = "System";
     public bool SendWithCtrlEnter { get; set; }
+    public bool UseSystemProxy { get; set; }
     public bool NotifyOnSendSuccess { get; set; } = true;
     public bool NotifyOnSendFailure { get; set; } = true;
 

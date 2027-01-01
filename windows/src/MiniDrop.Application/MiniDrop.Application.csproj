@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../../shared/lan/index.html" LogicalName="MiniDrop.Lan.html" />
     <ProjectReference Include="..\MiniDrop.Domain\MiniDrop.Domain.csproj" />
     <ProjectReference Include="..\MiniDrop.Storage\MiniDrop.Storage.csproj" />
     <ProjectReference Include="..\MiniDrop.WebDav\MiniDrop.WebDav.csproj" />

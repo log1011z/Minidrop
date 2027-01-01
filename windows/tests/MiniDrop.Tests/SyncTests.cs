@@ -52,7 +52,8 @@ public class SyncTests : IDisposable
 
     private void SeedItems(int year, int month, int count)
     {
-        var day = 1;
+        // At month end, the first days two months ago can already be outside the 90-day retention window.
+        var day = 15;
         for (var i = 0; i < count; i++)
         {
             var ts = new DateTimeOffset(year, month, day, 0, i % 24, 0, TimeSpan.Zero);

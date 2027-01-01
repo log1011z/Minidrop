@@ -1,6 +1,6 @@
-# MiniDrop 跨端协议规范 v1.1
+# MiniDrop 跨端协议规范 v1.3
 
-本文从 `DESIGN.md` 提炼 C#（Windows）与 Kotlin（Android）两端共同遵守的契约。两端不共享实现代码，但对本文所述内容的行为必须一致，并由 `fixtures/` 下的共享夹具测试保证。
+本文从 `DESIGN.md` 提炼 C#（Windows）与 Kotlin（Android）两端共同遵守的契约。两端独立实现 WebDAV 同步，使用 `fixtures/` 下的同一组样例验证行为。局域网直传共用 `shared/lan/index.html`。
 
 与设计文档冲突时以 `DESIGN.md` 为准；M0 实测结论回填后以 `docs/M0-RESULTS.md` 为准。
 
@@ -12,6 +12,7 @@
 message_path(id)   = items/<month(id)>/<id>.json
 tombstone_path(id) = tombstones/<month(id)>/<id>.json
 file_path(file_id) = files/<file_id>
+part_path(file_id, index) = files/<file_id>.part<index>
 ```
 
 - `month(id)`：解码消息 ULID 前 48 位时间戳，取 UTC `YYYY-MM`。禁止用当前月份或 `created_at` 推导。
@@ -27,13 +28,13 @@ file_path(file_id) = files/<file_id>
 - 解码时间戳：仅使用前 10 个字符；忽略大小写输入，输出统一大写。
 - 生命周期与月份只看 ULID 时间戳；`created_at` 只负责展示排序。
 
-## 3. 消息 JSON Schema v1
+## 3. 消息 JSON Schema v1 与 v2
 
 固定字段（未知字段必须忽略）；UTF-8、无 BOM；序列化字段顺序不参与正确性。
 
 | 字段 | 类型 | 规则 | 违反码 |
 |---|---|---|---|
-| `version` | int | 恒为 `1`；其他值拒绝 | `SCHEMA_VERSION` |
+| `version` | int | 无分块附件时为 `1`，至少一个附件分块时为 `2` | `SCHEMA_VERSION` |
 | `id` | string | 26 字符大写 ULID，必须与远端文件名一致 | `BAD_ULID` / `ID_MISMATCH` |
 | `device_id` | string | UUID v4 | `BAD_DEVICE` |
 | `device_name` | string | trim 后 1–32 个 Unicode 字符 | `BAD_DEVICE_NAME` |
@@ -45,10 +46,26 @@ file_path(file_id) = files/<file_id>
 | `files[].size` | int | 0 ≤ size ≤ 500 MB（配置上限） | `BAD_FILE_SIZE` |
 | `files[].mime` | string\|null | 可空；非空时 ≤ 127 个 ASCII 字符 | `BAD_MIME` |
 | `files[].sha256` | string\|null | 可空；非空时 64 位小写十六进制 | `BAD_SHA256` |
+| `files[].chunk_size` | int | 仅在 v2 的分块附件中出现，值为 `8388608` 且文件大于该值 | `BAD_FILE_SIZE` |
+| `files[].version_root` | string | 可选，与 `version_number` 同时出现。初版附件的 UUID v4，必须与当前附件 ID 不同 | `BAD_FILE_VERSION` |
+| `files[].version_number` | int | 可选，范围 2 至 2147483647 | `BAD_FILE_VERSION` |
 
 - 有效性：至少一段 trim 后非空 `text`，或至少一个文件；否则拒绝（`EMPTY_CONTENT`）。
 - JSON 解析失败或体积 > 2 MiB：拒绝（`BAD_JSON` / `TOO_LARGE`）。
 - 数字字段必须是非负整数；类型不符拒绝（`BAD_JSON`）。
+
+### 分块与恢复
+
+- 新上传超过 8 MiB 的附件拆成固定 8 MiB 的块，最后一块可短于 8 MiB。块序号从 0 开始，十进制无前导零。普通附件仍使用 `files/<uuid>`，同一消息可以包含两种附件。`size`、`sha256` 始终描述完整文件。
+- 分块写入只用普通 PUT。每个中间块收到成功响应后，将已确认的累计字节数写入本地 `files.uploaded_bytes`。重试时复核本机源文件，再读取已确认的本地前缀以重建摘要，只向服务器发送余下的块。`upload_jobs.bytes_done` 包含传输中的进度，不能用于推断服务器已接受多少数据。
+- 旧客户端会拒绝 v2。数据库升级时清除旧 `SCHEMA_VERSION` 拒绝记录，用户刷新后可重新获取。历史 v1 大文件仍以原路径下载。
+- 收到删除或过期清理时按 `ceil(size / chunk_size)` 枚举所有块。全部删除成功或返回 404，才可删除消息 JSON。
+
+### 文件版本
+
+省略两个版本字段的附件为 v1，以它自己的 `id` 标识整组版本。回传时为单个附件创建新的消息和文件，沿用最初的 `version_root`，将本机已知最大版本号加一。`text` 保存可选备注。恢复时读取所选版本的云端内容，作为新版本独立上传。每版有自己的生命周期，原始消息缺失时仍可按 `version_root` 分组。
+
+同名文件不自动合并。并发投递产生相同版号时保留全部记录，按版本号、消息 ID 和附件 ID 降序排列。未发布的记录显示队列状态。版本字段不改变顶层 `version` 或远端路径。
 
 ### Tombstone JSON Schema v1
 
@@ -104,7 +121,7 @@ downloading → 失败 → failed → 用户重试 → downloading
 cached → 缓存文件丢失 → remote
 ```
 
-下载/取消均由用户动作触发；`.part` 在取消或失败时删除；hash/size 不符删除文件置 failed。
+用户手动下载或继续下载。暂停、网络中断时保留非空 `.part`，本地清理会删除超过 48 小时的临时文件。根据临时文件长度跳过完整块，再向当前对象发出对象内偏移的 `Range: bytes=<offset>-` 请求。206 响应须匹配该对象的 Content-Range 起止位置和总长度。若返回 200，只重写当前对象。完成后核对大小和已有 SHA-256，内容不符删除临时文件并置 failed。
 
 ### 5.3 Timeline 推导
 
@@ -120,10 +137,10 @@ cached → 缓存文件丢失 → remote
 ## 6. 创建 / 删除时序
 
 ### 创建（不变量 I2）
-逐个 PUT `files/<uuid>`（全部成功）→ 序列化 JSON → PUT `items/<month>/<id>.json`。JSON PUT 成功即 commit；创建后绝不修改消息 JSON。
+逐个 PUT 附件或其全部分块（全部成功）→ 序列化 JSON → PUT `items/<month>/<id>.json`。JSON PUT 成功即 commit；创建后绝不修改消息 JSON。
 
 ### 删除（不变量 I5/I6）
-取消该消息传输 → PUT `tombstones/<month>/<id>.json`（commit）→ 本地删除行 → 逐个 DELETE `files/<uuid>`（404 视为成功）→ 最后 DELETE `items/<month>/<id>.json`。墓碑 PUT 失败则本地保持不变。崩溃恢复依赖 `R∩T` 收敛：GET item 得文件 UUID，重复 DELETE，最后删 item。
+取消该消息传输 → PUT `tombstones/<month>/<id>.json`（commit）→ 本地删除行 → 逐个 DELETE 附件或其全部分块（404 视为成功）→ 最后 DELETE `items/<month>/<id>.json`。墓碑 PUT 失败则本地保持不变。崩溃恢复依赖 `R∩T` 收敛：GET item 得文件 UUID，重复 DELETE，最后删 item。
 
 ## 7. 同步算法（接收侧，全部手动触发）
 

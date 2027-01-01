@@ -2,6 +2,7 @@ package com.minidrop.app.data
 
 import android.content.Context
 import android.util.Base64
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -30,6 +31,8 @@ data class MiniDropSettings(
     val notifyOnSend: Boolean,
     val downloadTreeUri: String? = null, // SAF 目录；null = 应用私有目录
     val theme: AppTheme = AppTheme.SYSTEM,
+    val useSystemProxy: Boolean = false,
+    val autoSendPhotos: Boolean = false,
 ) {
     val isConfigured: Boolean get() = account.isNotBlank()
 }
@@ -46,6 +49,8 @@ class SettingsStore(private val context: Context) {
         val SECRET_BLOB = stringPreferencesKey("webdav_password_blob")
         val DOWNLOAD_TREE = stringPreferencesKey("download_tree_uri")
         val THEME = stringPreferencesKey("theme")
+        val USE_SYSTEM_PROXY = booleanPreferencesKey("use_system_proxy")
+        val AUTO_SEND_PHOTOS = booleanPreferencesKey("auto_send_photos")
     }
 
     companion object {
@@ -62,6 +67,8 @@ class SettingsStore(private val context: Context) {
             notifyOnSend = p[Keys.NOTIFY_ON_SEND] != "false",
             downloadTreeUri = p[Keys.DOWNLOAD_TREE],
             theme = AppTheme.entries.firstOrNull { it.name == p[Keys.THEME] } ?: AppTheme.SYSTEM,
+            useSystemProxy = p[Keys.USE_SYSTEM_PROXY] ?: false,
+            autoSendPhotos = p[Keys.AUTO_SEND_PHOTOS] ?: false,
         )
     }
 
@@ -84,6 +91,8 @@ class SettingsStore(private val context: Context) {
         downloadTreeUri: String? = null,
         newPassword: String? = null,
         theme: AppTheme = AppTheme.SYSTEM,
+        useSystemProxy: Boolean = false,
+        autoSendPhotos: Boolean = false,
     ) {
         context.dataStore.edit { p ->
             if (newPassword != null) {
@@ -96,6 +105,8 @@ class SettingsStore(private val context: Context) {
             p[Keys.MAX_FILE_BYTES] = maxFileBytes
             p[Keys.NOTIFY_ON_SEND] = if (notifyOnSend) "true" else "false"
             p[Keys.THEME] = theme.name
+            p[Keys.USE_SYSTEM_PROXY] = useSystemProxy
+            p[Keys.AUTO_SEND_PHOTOS] = autoSendPhotos
             if (downloadTreeUri == null) p.remove(Keys.DOWNLOAD_TREE) else p[Keys.DOWNLOAD_TREE] = downloadTreeUri
         }
     }

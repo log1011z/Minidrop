@@ -7,6 +7,15 @@ public static class RemotePaths
     public static string TombstonePath(string month, string messageId) => $"tombstones/{month}/{messageId}.json";
     public static string FilePath(string fileId) => $"files/{fileId}";
 
+    public static string PartPath(string id, long offset, int chunkSize) =>
+        chunkSize == 0 ? FilePath(id) : $"{FilePath(id)}.part{offset / chunkSize}";
+
+    public static IEnumerable<string> FileParts(string id, long size, int chunkSize)
+    {
+        if (chunkSize == 0) yield return FilePath(id);
+        else for (long i = 0; i < size; i += chunkSize) yield return PartPath(id, i, chunkSize);
+    }
+
     public static string ItemsMonthDir(string month) => $"items/{month}";
     public static string TombstonesMonthDir(string month) => $"tombstones/{month}";
     public static string ItemsRoot => "items";

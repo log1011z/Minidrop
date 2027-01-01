@@ -211,9 +211,21 @@ public sealed class Database : IDisposable
               last_tombstone_signature TEXT
             );
             """);
-        using var column = _connection.CreateCommand();
-        column.CommandText = "SELECT 1 FROM pragma_table_info('files') WHERE name = 'cache_modified_at'";
-        if (column.ExecuteScalar() is null)
-            Execute("ALTER TABLE files ADD COLUMN cache_modified_at INTEGER");
+        bool AddFileColumn(string name, string type)
+        {
+            using var column = _connection.CreateCommand();
+            column.CommandText = $"SELECT 1 FROM pragma_table_info('files') WHERE name = '{name}'";
+            if (column.ExecuteScalar() is not null) return false;
+            Execute($"ALTER TABLE files ADD COLUMN {name} {type}");
+            return true;
+        }
+
+        AddFileColumn("cache_modified_at", "INTEGER");
+        AddFileColumn("version_root", "TEXT");
+        AddFileColumn("version_number", "INTEGER NOT NULL DEFAULT 1");
+        if (AddFileColumn("chunk_size", "INTEGER NOT NULL DEFAULT 0"))
+            Execute("DELETE FROM rejected_items WHERE reason_code = 'SCHEMA_VERSION'");
+        AddFileColumn("uploaded_bytes", "INTEGER NOT NULL DEFAULT 0");
+        Execute("CREATE INDEX IF NOT EXISTS idx_files_version_root ON files(version_root)");
     }
 }

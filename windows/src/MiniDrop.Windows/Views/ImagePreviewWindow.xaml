@@ -16,11 +16,11 @@
             </Canvas>
         </Grid>
         <Grid x:Name="Navigation" Margin="12,0" VerticalAlignment="Center">
-            <Border Background="{DynamicResource LayerFillColorDefaultBrush}" CornerRadius="8" HorizontalAlignment="Left">
+            <Border Style="{StaticResource Surface}" CornerRadius="16" HorizontalAlignment="Left">
                 <Button x:Name="Previous" Style="{StaticResource IconButton}" Content="&#xE76B;" ToolTip="上一张 (←)"
                         AutomationProperties.Name="上一张" Click="Previous_Click" />
             </Border>
-            <Border Background="{DynamicResource LayerFillColorDefaultBrush}" CornerRadius="8" HorizontalAlignment="Right">
+            <Border Style="{StaticResource Surface}" CornerRadius="16" HorizontalAlignment="Right">
                 <Button x:Name="Next" Style="{StaticResource IconButton}" Content="&#xE76C;" ToolTip="下一张 (→)"
                         AutomationProperties.Name="下一张" Click="Next_Click" />
             </Border>
@@ -28,16 +28,21 @@
         <Border Grid.Row="1" Padding="12,8" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
                 Background="{DynamicResource LayerFillColorAltBrush}">
             <DockPanel>
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                    <Button Style="{StaticResource IconButton}" ToolTip="复制文件 (Ctrl+C)" Content="&#xE8C8;" Click="Copy_Click" />
-                    <Button Style="{StaticResource IconButton}" ToolTip="使用其他应用打开" Content="&#xE8A7;" Click="Open_Click" />
-                </StackPanel>
-                <StackPanel x:Name="ZoomControls" DockPanel.Dock="Left" Orientation="Horizontal" IsEnabled="False">
-                    <Button Style="{StaticResource IconButton}" ToolTip="缩小 (-)" Content="&#xE71F;" Click="ZoomOut_Click" />
-                    <Button x:Name="ZoomLabel" Style="{StaticResource QuietButton}" ToolTip="原始大小 (1)" Content="100%" MinWidth="64" Click="Original_Click" />
-                    <Button Style="{StaticResource IconButton}" ToolTip="放大 (+)" Content="&#xE8A3;" Click="ZoomIn_Click" />
-                    <Button Style="{StaticResource IconButton}" ToolTip="适应窗口 (0)" Content="&#xE9A6;" Click="Fit_Click" Margin="5,0,0,0" />
-                </StackPanel>
+                <Border DockPanel.Dock="Right" CornerRadius="11" Background="{StaticResource BlueTint}" Padding="2">
+                    <StackPanel Orientation="Horizontal">
+                        <Button Style="{StaticResource IconButton}" ToolTip="复制文件 (Ctrl+C)" Content="&#xE8C8;" Click="Copy_Click" />
+                        <Button Style="{StaticResource IconButton}" ToolTip="使用其他应用打开" Content="&#xE8A7;" Click="Open_Click" />
+                    </StackPanel>
+                </Border>
+                <Border DockPanel.Dock="Left" CornerRadius="11" Background="{DynamicResource SubtleFillColorSecondaryBrush}" Padding="2">
+                    <StackPanel x:Name="ZoomControls" Orientation="Horizontal" IsEnabled="False">
+                        <Button Style="{StaticResource IconButton}" ToolTip="缩小 (-)" Content="&#xE71F;" Click="ZoomOut_Click" />
+                        <Button x:Name="ZoomLabel" Style="{StaticResource QuietButton}" ToolTip="原始大小 (1)" Content="100%" MinWidth="58" FontWeight="SemiBold" Padding="6,0" Click="Original_Click" />
+                        <Button Style="{StaticResource IconButton}" ToolTip="放大 (+)" Content="&#xE8A3;" Click="ZoomIn_Click" />
+                        <Border Width="1" Height="15" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="2,0" />
+                        <Button Style="{StaticResource IconButton}" ToolTip="适应窗口 (0)" Content="&#xE9A6;" Click="Fit_Click" />
+                    </StackPanel>
+                </Border>
                 <TextBlock x:Name="Details" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis"
                            HorizontalAlignment="Center" Margin="8,0" />
             </DockPanel>

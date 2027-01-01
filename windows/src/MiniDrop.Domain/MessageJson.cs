@@ -54,7 +54,7 @@ public static class MessageJson
             // version
             if (!root.TryGetProperty("version", out var versionEl) || versionEl.ValueKind != JsonValueKind.Number || !versionEl.TryGetInt32(out var version))
                 return MessageParseResult.Fail(RejectReasons.SchemaVersion);
-            if (version != 1)
+            if (version is not (1 or 2))
                 return MessageParseResult.Fail(RejectReasons.SchemaVersion);
 
             // id
@@ -150,9 +150,28 @@ public static class MessageJson
                             return MessageParseResult.Fail(RejectReasons.BadSha256);
                     }
 
-                    files.Add(new RemoteFile(fid, name, size, mime, sha));
+                    string? versionRoot = null;
+                    var number = 1;
+                    var hasRoot = f.TryGetProperty("version_root", out var rootEl);
+                    var hasNumber = f.TryGetProperty("version_number", out var numberEl);
+                    if (hasRoot || hasNumber)
+                    {
+                        versionRoot = rootEl.ValueKind == JsonValueKind.String ? rootEl.GetString() : null;
+                        if (!IsUuidV4(versionRoot) || string.Equals(versionRoot, fid, StringComparison.OrdinalIgnoreCase)
+                            || numberEl.ValueKind != JsonValueKind.Number || !numberEl.TryGetInt32(out number) || number < 2)
+                            return MessageParseResult.Fail(RejectReasons.BadFileVersion);
+                    }
+                    var chunkSize = 0;
+                    if (f.TryGetProperty("chunk_size", out var chunk) &&
+                        (version != 2 || chunk.ValueKind != JsonValueKind.Number || !chunk.TryGetInt32(out chunkSize)
+                         || chunkSize != Limits.ChunkSize || size <= chunkSize))
+                        return MessageParseResult.Fail(RejectReasons.BadFileSize);
+                    files.Add(new RemoteFile(fid, name, size, mime, sha, versionRoot, number, chunkSize));
                 }
             }
+
+            if (version == 2 && files?.Any(f => f.ChunkSize > 0) != true)
+                return MessageParseResult.Fail(RejectReasons.SchemaVersion);
 
             // 有效性：至少一段非空文字或至少一个文件
             var hasText = !string.IsNullOrWhiteSpace(text);
@@ -165,7 +184,8 @@ public static class MessageJson
 
     // ---------- 序列化 ----------
 
-    public sealed record DraftFile(string Id, string Name, long Size, string? Mime, string? Sha256);
+    public sealed record DraftFile(string Id, string Name, long Size, string? Mime, string? Sha256,
+        string? VersionRoot = null, int VersionNumber = 1, int ChunkSize = 0);
 
     public sealed record Draft(
         string Id,
@@ -180,7 +200,7 @@ public static class MessageJson
         var buffer = new ArrayBufferWriter<byte>(1024);
         using var writer = new Utf8JsonWriter(buffer);
         writer.WriteStartObject();
-        writer.WriteNumber("version", 1);
+        writer.WriteNumber("version", draft.Files?.Any(f => f.ChunkSize > 0) == true ? 2 : 1);
         writer.WriteString("id", draft.Id);
         writer.WriteString("device_id", draft.DeviceId);
         writer.WriteString("device_name", draft.DeviceName);
@@ -202,6 +222,12 @@ public static class MessageJson
                 writer.WriteNumber("size", f.Size);
                 if (f.Mime is null) writer.WriteNull("mime"); else writer.WriteString("mime", f.Mime);
                 if (f.Sha256 is null) writer.WriteNull("sha256"); else writer.WriteString("sha256", f.Sha256);
+                if (f.ChunkSize > 0) writer.WriteNumber("chunk_size", f.ChunkSize);
+                if (f.VersionRoot is not null)
+                {
+                    writer.WriteString("version_root", f.VersionRoot);
+                    writer.WriteNumber("version_number", f.VersionNumber);
+                }
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();

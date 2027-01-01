@@ -1,141 +1,130 @@
 package com.minidrop.app.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.LaptopWindows
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
-import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
-import kotlinx.coroutines.launch
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.content.consume
-import androidx.compose.foundation.content.contentReceiver
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.stringResource
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withLink
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.CloseFullscreen
-import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.TableChart
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
-import com.minidrop.app.core.FileStates
-import com.minidrop.app.core.ErrorCodes
-import com.minidrop.app.sync.sourceIssue
-import com.minidrop.app.data.db.FileEntity
-import com.minidrop.app.data.db.TimelineRow
-import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.WarningAmber
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.minidrop.app.R
+import com.minidrop.app.core.ErrorCodes
+import com.minidrop.app.core.FileStates
+import com.minidrop.app.data.db.FileEntity
+import com.minidrop.app.data.db.TimelineRow
+import com.minidrop.app.sync.sourceIssue
+import kotlinx.coroutines.launch
 
 // Room 会按条通知。同一批后续记录可能插在首条之下，按上次读到的排序位置计算。
 internal fun countNewShares(rows: List<TimelineRow>, seen: TimelineRow?): Int {
@@ -147,7 +136,7 @@ internal fun countNewShares(rows: List<TimelineRow>, seen: TimelineRow?): Int {
 }
 
 /** 时间线 + 输入栏（§10.4）：只读 Room，刷新/加载更早为显式用户动作。 */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TimelineScreen(
     onOpenSettings: () -> Unit,
@@ -161,8 +150,20 @@ fun TimelineScreen(
     val hasFailures by vm.hasUploadFailures.collectAsStateWithLifecycle()
     val syncIssue by vm.syncIssue.collectAsStateWithLifecycle()
     imagePreview?.let { ImagePreviewDialog(it, vm::dismissImagePreview, vm::usePreview) }
-    var deleteTarget by remember { mutableStateOf<TimelineRow?>(null) }
+    var versionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var startVersion by rememberSaveable { mutableStateOf(false) }
+    versionId?.let { id ->
+        FileVersionsSheet(vm, id, startVersion) { versionId = null }
+    }
+    var deleteTargets by remember { mutableStateOf<List<TimelineRow>?>(null) }
     val listState = rememberLazyListState()
+    val feedbackBusy = state.busy || state.sending || downloads.isNotEmpty() || batches.isNotEmpty()
+    LaunchedEffect(state.statusText, feedbackBusy) {
+        if (!feedbackBusy && state.statusText.isNotBlank()) {
+            kotlinx.coroutines.delay(4500)
+            vm.dismissStatus()
+        }
+    }
     val scope = rememberCoroutineScope()
     val showTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 1 } }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -183,14 +184,30 @@ fun TimelineScreen(
             if (newItems > 0) listState.scrollToItem(0)
         }
     }
-    val searchFocus = remember { FocusRequester() }
+    val focus = LocalFocusManager.current
+    var selectedIds by rememberSaveable(filter, search) { mutableStateOf(listOf<String>()) }
+    val selected = remember(selectedIds, state.timeline) {
+        if (selectedIds.isEmpty()) emptyList() else {
+            val ids = selectedIds.toSet()
+            state.timeline.filter { it.id in ids }
+        }
+    }
+    val selecting = selected.isNotEmpty()
+    fun clearSelection() { selectedIds = emptyList() }
+    fun select(row: TimelineRow) {
+        if (!selecting) focus.clearFocus()
+        selectedIds = if (row.id in selectedIds) selectedIds - row.id else selectedIds + row.id
+    }
     val keyboard = LocalSoftwareKeyboardController.current
 
     fun closeSearch() { search = ""; searching = false }
-    BackHandler(enabled = searching || filtering) {
-        if (searching) closeSearch() else filter = TimelineFilter.ALL
+    BackHandler(enabled = selecting || searching || filtering) {
+        when {
+            selecting -> clearSelection()
+            searching -> closeSearch()
+            else -> filter = TimelineFilter.ALL
+        }
     }
-    LaunchedEffect(searching) { if (searching) searchFocus.requestFocus() }
     LaunchedEffect(search, filter) {
         if (filtering) contextId = null
         if (search.isNotBlank()) kotlinx.coroutines.delay(160)
@@ -234,73 +251,38 @@ fun TimelineScreen(
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground,
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .miniDropBackground()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
             .wrapContentWidth()
             .widthIn(max = 820.dp)
             .imePadding(), // 输入法调起时输入栏浮在键盘上方
         topBar = {
-            Column {
-                TopAppBar(
-                    navigationIcon = {
-                        if (searching) IconButton(onClick = ::closeSearch) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "退出搜索")
-                        }
+            Column(Modifier.statusBarsPadding()) {
+                TimelineHeader(
+                    search = if (searching) search else null,
+                    onQuery = { if (it == null) closeSearch() else { searching = true; search = it } },
+                    results = state.timeline.size.toString() + if (state.moreLocal) "+ 条" else " 条",
+                    selected = selected.size, allSelected = selected.size == state.timeline.size,
+                    onSelectAll = {
+                        selectedIds = if (selected.size == state.timeline.size) emptyList() else state.timeline.map { it.id }
                     },
-                    title = {
-                        if (searching) {
-                            BasicTextField(
-                                value = search, onValueChange = { search = it }, singleLine = true,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
-                                modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                decorationBox = { inner ->
-                                    Box {
-                                        if (search.isEmpty()) Text("搜索正文、文件名或设备", style = MaterialTheme.typography.bodyLarge,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                                        inner()
-                                    }
-                                },
-                            )
-                        } else {
-                            Text("MiniDrop", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.clickable(onClickLabel = "回到最新") { scope.launch { listState.animateScrollToItem(0) } })
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                    actions = {
-                        if (searching) {
-                            if (search.isNotBlank()) Text(
-                                state.timeline.size.toString() + (if (state.moreLocal) "+ 条" else " 条"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (search.isNotEmpty()) IconButton(onClick = { search = "" }) {
-                                Icon(Icons.Filled.Close, contentDescription = "清空搜索")
-                            }
-                        } else {
-                            IconButton(onClick = { searching = true }) {
-                                Icon(Icons.Filled.Search, contentDescription = "搜索本地投递")
-                            }
-                            IconButton(onClick = { if (state.configured) vm.refresh() else onOpenSettings() }, enabled = !state.busy) {
-                                Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.refresh))
-                            }
-                            IconButton(onClick = onOpenSettings) {
-                                Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.settings))
-                            }
-                        }
-                    },
+                    onCancel = ::clearSelection,
+                    busy = state.busy, onRefresh = { if (state.configured) vm.refresh() else onOpenSettings() },
+                    onOpenSettings = onOpenSettings, onTop = { scope.launch { listState.animateScrollToItem(0) } },
                 )
                 MiniDropTabs(remember { TimelineFilter.entries.map { it.title } }, filter.ordinal,
                     alert = if (hasFailures) TimelineFilter.PENDING.ordinal else null,
-                ) { filter = TimelineFilter.entries[it] }
+                ) {
+                    if (filter.ordinal == it) scope.launch { listState.animateScrollToItem(0) }
+                    else filter = TimelineFilter.entries[it]
+                }
                 syncIssue?.let { issue ->
                     Surface(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                        shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp),
+                        shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     ) {
                         val stacked = LocalDensity.current.fontScale > 1.3f
@@ -332,166 +314,17 @@ fun TimelineScreen(
             }
         },
         bottomBar = {
-            BoxWithConstraints(Modifier.navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                val compact = maxHeight < 500.dp
-                val expandedHeight = if (compact) (maxHeight * 0.33f).coerceIn(60.dp, 140.dp) else 220.dp
-                Column {
-                    val input = vm.input.text
-                    val tooLong = remember(input) { textTooLong(input.toString()) }
-                    if (state.attachments.isNotEmpty()) {
-                        var showFiles by remember(compact) { mutableStateOf(!compact) }
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            val size = remember(state.attachments) { state.attachments.sumOf { it.file.length() } }
-                            Row(Modifier.weight(1f).height(44.dp).clickable(
-                                onClickLabel = if (showFiles) "收起附件" else "展开附件",
-                                onClick = { showFiles = !showFiles },
-                            ), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(if (showFiles) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                    contentDescription = null, modifier = Modifier.size(20.dp))
-                                Text("${state.attachments.size} 个附件 · ${formatFileSize(size)}",
-                                    style = MaterialTheme.typography.labelMedium)
-                            }
-                            TextButton(onClick = vm::clearAttachments, enabled = !state.sending) { Text("清空附件") }
-                        }
-                        if (showFiles) Column(Modifier.fillMaxWidth().heightIn(max = if (compact) 48.dp else 96.dp)
-                            .verticalScroll(rememberScrollState())) {
-                            state.attachments.forEach { file ->
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    val image = isPreviewImage(file.displayName, null)
-                                    Row(Modifier.weight(1f).height(42.dp).background(MaterialTheme.colorScheme.surface,
-                                        RoundedCornerShape(7.dp)).clickable(enabled = !state.sending, onClickLabel = "预览附件") {
-                                        vm.previewAttachment(file)
-                                    }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        if (image) DraftImage(file.file.absolutePath, file.displayName)
-                                        else FileIcon(file.displayName, null)
-                                        Text(file.displayName, modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                                        Text(formatFileSize(file.file.length()), style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    IconButton(onClick = { vm.removeAttachment(file) }, enabled = !state.sending) {
-                                        Icon(Icons.Filled.Close, contentDescription = "移除附件 ${file.displayName}")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (tooLong) Row(Modifier.fillMaxWidth().padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("文字超过 100 KiB 上限", color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        TextButton(onClick = vm::attachText, enabled = !state.sending) { Text("转为文本附件") }
-                    }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        var expanded by rememberSaveable { mutableStateOf(false) }
-
-                        // 输入框容器：内嵌 + 号与放大按钮
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { pickFiles.launch(arrayOf("*/*")) },
-                                    enabled = !state.sending,
-                                    modifier = Modifier.size(44.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Add,
-                                        contentDescription = "添加文件",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                BasicTextField(
-                                    state = vm.input,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .contentReceiver { content ->
-                                            // 只提取用户粘贴或由输入法提交的附件，普通文字继续交给输入框。
-                                            val uris = linkedSetOf<android.net.Uri>()
-                                            val remaining = content.consume { item ->
-                                                val uri = item.uri
-                                                if (uri?.scheme != "content") false else {
-                                                    uris += uri
-                                                    true
-                                                }
-                                            }
-                                            if (uris.isNotEmpty()) vm.onFilesPicked(uris.toList())
-                                            remaining
-                                        }
-                                        .padding(vertical = 8.dp)
-                                        .heightIn(min = 20.dp, max = when {
-                                            expanded -> expandedHeight
-                                            compact -> 56.dp
-                                            else -> 80.dp
-                                        }),
-                                    textStyle = LocalTextStyle.current.copy(fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface),
-                                    lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = if (expanded) 12 else 4),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    decorator = { inner ->
-                                        Box {
-                                            if (input.isEmpty()) {
-                                                Text(
-                                                    stringResource(R.string.input_hint),
-                                                    style = LocalTextStyle.current.copy(
-                                                        fontSize = 15.sp,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    ),
-                                                    maxLines = 1,
-                                                )
-                                            }
-                                            inner()
-                                        }
-                                    },
-                                )
-                                IconButton(
-                                    onClick = { expanded = !expanded },
-                                    modifier = Modifier.size(44.dp),
-                                ) {
-                                    Icon(
-                                        if (expanded) Icons.Filled.CloseFullscreen else Icons.Filled.OpenInFull,
-                                        contentDescription = if (expanded) "收起输入框" else "放大输入框",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-
-                        if (picking != null) OutlinedButton(
-                            onClick = vm::cancelPicking,
-                            modifier = Modifier.padding(start = 8.dp).height(46.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp),
-                        ) { Text("取消") }
-                        else Button(
-                            onClick = { vm.sendInput() },
-                            enabled = !state.sending && !tooLong && (input.isNotBlank() || state.attachments.isNotEmpty()),
-                            modifier = Modifier
-                                .padding(start = 8.dp)
-                                .height(46.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.send), modifier = Modifier.size(20.dp))
-                        }
-                    }
-                    val feedback = picking ?: state.statusText
-                    if (feedback.isNotBlank()) Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
-                        Text(
-                            feedback,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
+            if (selecting) {
+                SelectionBar(
+                    rows = selected,
+                    sharing = selected.any { row -> row.id in batches || row.files.any { it.fileId in downloads } },
+                    onCopy = { vm.copyText(selected.selectionText()); clearSelection() },
+                    onFavorite = { vm.toggleFavorites(selected); clearSelection() },
+                    onShare = { vm.shareSelection(selected); clearSelection() },
+                    onDownload = { vm.downloadSelection(selected); clearSelection() },
+                    onDelete = { deleteTargets = selected },
+                )
+            } else TimelineComposer(vm, state, picking, onPickFiles = { pickFiles.launch(arrayOf("*/*")) })
         },
     ) { padding ->
         PullToRefreshBox(
@@ -502,7 +335,7 @@ fun TimelineScreen(
                 .padding(padding),
         ) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 8.dp),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp),
             ) {
                 if (!state.configured && state.timeline.isNotEmpty()) {
                     item(key = "configuration", contentType = "notice") {
@@ -536,33 +369,41 @@ fun TimelineScreen(
                 items(state.timeline, key = { it.id },
                     contentType = { if (it.files.isEmpty()) "text" else "files" },
                 ) { row ->
-                    MessageCard(
-                        row = row,
-                        query = state.query,
-                        files = row.files.sortedBy { it.idx },
-                        highlighted = contextId == row.id,
-                        onContext = if (filtering) ({ showContext(row) }) else null,
-                        downloads = downloads,
-                        batchActive = row.id in batches,
-                        onDownloadAll = { vm.downloadAll(row) },
-                        onShareAll = { vm.downloadAll(row, share = true) },
+                    SwipeActions(
+                        enabled = !selecting, favorite = row.favorite,
+                        onCopy = row.text?.takeIf { it.isNotBlank() }?.let { { vm.copyText(it) } },
                         onFavorite = { vm.toggleFavorite(row) },
-                        onCopied = vm::notifyCopied,
-                        onCancel = vm::cancelDownload,
-                        onOpen = vm::openFile,
-                        onDownload = vm::downloadFile,
-                        onSaveCopy = ::chooseDestination,
-                        onReselect = { pickFiles.launch(arrayOf("*/*")) },
-                        onShare = vm::shareFile,
-                        onShareText = vm::shareText,
-                        onOpenSettings = onOpenSettings,
-                        onRetryUpload = { vm.retryUpload(row.id) },
-                        onDeleteRequest = { deleteTarget = row },
-                    )
+                    ) {
+                        MessageCard(
+                            row = row,
+                            query = state.query,
+                            files = row.files.sortedBy { it.idx },
+                            highlighted = contextId == row.id,
+                            onContext = if (filtering) ({ showContext(row) }) else null,
+                            downloads = downloads,
+                            batchActive = row.id in batches,
+                            onDownloadAll = { vm.downloadAll(row) },
+                            onShareAll = { vm.downloadAll(row, share = true) },
+                            onFavorite = { vm.toggleFavorite(row) },
+                            onCopy = vm::copyText,
+                            selecting = selecting, selected = row.id in selectedIds, onSelect = { select(row) },
+                            onCancel = vm::cancelDownload,
+                            onOpen = vm::openFile,
+                            onVersions = { id, compose -> startVersion = compose; versionId = id },
+                            onDownload = vm::downloadFile,
+                            onSaveCopy = ::chooseDestination,
+                            onReselect = { pickFiles.launch(arrayOf("*/*")) },
+                            onShare = vm::shareFile,
+                            onShareText = vm::shareText,
+                            onOpenSettings = onOpenSettings,
+                            onRetryUpload = { vm.retryUpload(row.id) },
+                            onDeleteRequest = { deleteTargets = listOf(row) },
+                        )
+                    }
                 }
                 if (state.canLoadOlder) item(key = "history", contentType = "footer") {
                     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                        OutlinedButton(onClick = vm::loadOlder, enabled = !state.busy) {
+                        TextButton(onClick = vm::loadOlder, enabled = !state.busy) {
                             Text(if (state.moreLocal) "加载更多本地记录" else stringResource(R.string.load_older))
                         }
                     }
@@ -585,35 +426,50 @@ fun TimelineScreen(
         }
     }
 
-    deleteTarget?.let { target ->
-        val localOnly = target.jobState != null
+    deleteTargets?.let { targets ->
+        val target = targets.singleOrNull()
+        val pending = targets.count { it.jobState != null }
+        val published = targets.size - pending
+        val localOnly = published == 0
+        val folded = targets.sumOf { it.foldedIds?.split(',')?.size ?: 0 }
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text(if (localOnly) "移除待发送投递？" else "删除投递？") },
+            onDismissRequest = { deleteTargets = null },
+            title = { Text(when {
+                localOnly -> "移除 $pending 条待发投递？"
+                target != null -> "删除投递？"
+                else -> "删除选中的 ${targets.size} 条投递？"
+            }) },
             text = {
                 Column {
-                    Surface(shape = RoundedCornerShape(7.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                    if (target != null) Surface(shape = RoundedCornerShape(7.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                         Column(Modifier.fillMaxWidth().padding(12.dp)) {
                             val summary = target.text?.trim()?.takeIf { it.isNotEmpty() }?.substringBefore('\n')
                                 ?: target.files.minByOrNull { it.idx }?.name.orEmpty()
                             Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                            val count = if (target.files.isEmpty()) "" else "  ·  ${target.files.size} 个附件"
+                            val count = if (target.files.isEmpty()) "" else "  ·  ${target.files.size + folded} 个附件"
                             Text(target.deviceName + "  ·  " + formatMessageTime(target.createdAt, today = java.time.LocalDate.now()) + count,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(top = 4.dp))
                         }
                     }
-                    Text(if (localOnly) "移除本机记录和发送任务，保留原始文件。"
-                        else stringResource(R.string.delete_confirm), modifier = Modifier.padding(top = 12.dp))
+                    if (published > 0) Text(if (target != null) stringResource(R.string.delete_confirm)
+                        else "$published 条已发布的投递及其附件将从所有设备删除，无法恢复。",
+                        modifier = Modifier.padding(top = if (target == null) 0.dp else 12.dp))
+                    if (pending > 0) Text("$pending 条待发投递只会移除本机记录和发送任务，保留原始文件。")
+                    if (folded > 0) Text("其中包含 $folded 个已折叠的旧版。")
                 }
             },
             confirmButton = {
-                TextButton(onClick = { vm.delete(target.id, localOnly); deleteTarget = null }) {
+                TextButton(enabled = !state.busy, onClick = {
+                    vm.delete(targets)
+                    clearSelection()
+                    deleteTargets = null
+                }) {
                     Text(if (localOnly) "移除" else stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+                TextButton(onClick = { deleteTargets = null }) { Text("取消") }
             },
         )
     }
@@ -661,9 +517,13 @@ private fun MessageCard(
     onDownloadAll: () -> Unit,
     onShareAll: () -> Unit,
     onFavorite: () -> Unit,
-    onCopied: () -> Unit,
+    onCopy: (String) -> Unit,
+    selecting: Boolean,
+    selected: Boolean,
+    onSelect: () -> Unit,
     onCancel: (String) -> Unit,
     onOpen: (String) -> Unit,
+    onVersions: (String, Boolean) -> Unit,
     onDownload: (String) -> Unit,
     onSaveCopy: (String) -> Unit,
     onShare: (String) -> Unit,
@@ -673,163 +533,185 @@ private fun MessageCard(
     onRetryUpload: () -> Unit,
     onDeleteRequest: () -> Unit,
 ) {
-    Card(
-        shape = RoundedCornerShape(10.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 5.dp),
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) colors.primaryContainer else colors.surface,
+        contentColor = colors.onSurface,
+        border = if (selected || highlighted) BorderStroke(1.5.dp, colors.primary)
+            else BorderStroke(0.5.dp, colors.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(start = 14.dp, end = 12.dp, top = 5.dp, bottom = 13.dp)) {
-            val context = LocalContext.current
-            val local = row.direction == "out"
-            val sourceFailure = row.jobErrorCode == ErrorCodes.SOURCE_CHANGED || row.jobErrorCode == ErrorCodes.SOURCE_MISSING
-            val largeType = LocalDensity.current.fontScale > 1.3f
-            val time = formatMessageTime(row.createdAt, today = java.time.LocalDate.now())
-            var menu by remember { mutableStateOf(false) }
-            Row(modifier = Modifier.fillMaxWidth().combinedClickable(
-                onClickLabel = if (onContext != null) "查看上下文" else "更多操作",
-                onClick = onContext ?: { menu = true }, onLongClick = { menu = true }),
-                verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(28.dp).background(
-                    if (local) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.tertiaryContainer,
-                    RoundedCornerShape(7.dp),
-                ), contentAlignment = Alignment.Center) {
-                    Icon(if (local) Icons.Filled.PhoneAndroid else Icons.Filled.LaptopWindows, null,
-                        modifier = Modifier.size(16.dp),
-                        tint = if (local) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onTertiaryContainer)
-                }
-                Column(Modifier.weight(1f).padding(start = 8.dp).padding(vertical = if (largeType) 6.dp else 0.dp)) {
-                    Text(markedText(row.deviceName, query),
-                        maxLines = if (query.isNotEmpty() && row.deviceName.contains(query, ignoreCase = true)) Int.MAX_VALUE else 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                    if (largeType) Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (!largeType) Text(time, style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp, end = 4.dp))
-                IconButton(onClick = onFavorite, modifier = Modifier.size(40.dp)) {
-                    Icon(if (row.favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
-                        contentDescription = if (row.favorite) "取消收藏" else "收藏到本机",
-                        modifier = Modifier.size(20.dp),
-                        tint = if (row.favorite) warmAccent() else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Box {
-                    IconButton(onClick = { menu = true }, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.Filled.MoreHoriz, contentDescription = "更多操作")
-                    }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        if (onContext != null) DropdownMenuItem(
-                            text = { Text("查看上下文") }, leadingIcon = { Icon(Icons.Filled.MyLocation, null) },
-                            onClick = { menu = false; onContext() },
-                        )
-                        if (!row.text.isNullOrBlank()) DropdownMenuItem(
-                            text = { Text(stringResource(R.string.copy)) }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
-                            onClick = {
-                                menu = false
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("MiniDrop", row.text))
-                                onCopied()
-                            },
-                        )
-                        if (!row.text.isNullOrBlank()) DropdownMenuItem(
-                            text = { Text("分享文字") }, leadingIcon = { Icon(Icons.Filled.Share, null) },
-                            onClick = { menu = false; onShareText(row.text) },
-                        )
-                        if (files.size > 1 && !batchActive && !sourceFailure) DropdownMenuItem(
-                            text = { Text("分享全部附件") }, leadingIcon = { Icon(Icons.Filled.Share, null) },
-                            onClick = { menu = false; onShareAll() },
-                        )
-                        if ((!local || batchActive) && files.size > 1) DropdownMenuItem(
-                            text = { Text(if (batchActive) "取消批量下载" else "下载全部附件") },
-                            leadingIcon = { Icon(if (batchActive) Icons.Filled.Close else Icons.Filled.Download, null) },
-                            onClick = { menu = false; onDownloadAll() },
-                        )
-                        DropdownMenuItem(text = { Text(if (row.jobState == null) "删除投递" else "移除待发送投递", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Filled.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                            onClick = { menu = false; onDeleteRequest() })
-                    }
-                }
-            }
-            val separateStatus = largeType && (row.jobState == "failed" || row.jobState == "retry_wait")
-            if (separateStatus) StatusText(row, Modifier)
-            if (row.jobState != null) Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!separateStatus) StatusText(row, if (row.jobState == "retry_wait") Modifier.weight(1f) else Modifier)
-                if (row.jobState == "uploading" && (row.jobBytesTotal ?: 0) > 0) {
-                    LinearProgressIndicator(
-                        progress = { ((row.jobBytesDone ?: 0).toFloat() / row.jobBytesTotal!!).coerceIn(0f, 1f) },
-                        modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                    )
-                }
-                if ((row.jobState == "failed" && !sourceFailure) || row.jobState == "retry_wait") {
-                    if (row.jobState == "failed" && row.jobErrorCode == "AUTH")
-                        TextButton(onClick = onOpenSettings, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("检查设置") }
-                    TextButton(onClick = onRetryUpload, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text(if (row.jobState == "retry_wait") "立即重试" else stringResource(R.string.retry))
-                    }
-                }
-            }
-            if (row.jobState == "failed") {
-                val detail = if (sourceFailure) row.jobErrorMessage else null
-                Text(detail ?: transferError(row.jobErrorCode), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            if (!row.text.isNullOrBlank()) {
-                var expanded by rememberSaveable(row.id) { mutableStateOf(false) }
-                var overflowing by rememberSaveable(row.id, row.text) { mutableStateOf(false) }
-                val uriHandler = LocalUriHandler.current
-                val linkColor = MaterialTheme.colorScheme.primary
-                val linkedText = remember(row.text, query, linkColor, uriHandler) {
-                    buildAnnotatedString {
-                        var offset = 0
-                        messageLinks(row.text).forEach { link ->
-                            append(row.text.substring(offset, link.start))
-                            withLink(LinkAnnotation.Url(link.url,
-                                styles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
-                                linkInteractionListener = {
-                                    runCatching { uriHandler.openUri(link.url) }.onFailure {
-                                        android.widget.Toast.makeText(context, "无法打开链接", android.widget.Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                            )) { append(row.text.substring(link.start, link.end)) }
-                            offset = link.end
+        BoxWithConstraints {
+            val narrow = maxWidth < 336.dp
+            val inner = if (selecting) Modifier.clearAndSetSemantics { } else Modifier
+            Column(inner.padding(start = 14.dp, end = 12.dp, top = 7.dp, bottom = 14.dp)) {
+                val context = LocalContext.current
+                val local = row.direction == "out"
+                val sourceFailure = row.jobErrorCode == ErrorCodes.SOURCE_CHANGED || row.jobErrorCode == ErrorCodes.SOURCE_MISSING
+                val largeType = LocalDensity.current.fontScale > 1.3f
+                val time = formatMessageTime(row.createdAt, today = java.time.LocalDate.now())
+                var menu by remember { mutableStateOf(false) }
+                Box(Modifier.fillMaxWidth()) {
+                    val stackTime = narrow || LocalDensity.current.fontScale > 1.1f
+                    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).combinedClickable(
+                        enabled = !selecting, onClickLabel = if (onContext != null) "查看上下文" else "更多操作",
+                        onClick = onContext ?: { menu = true }, onLongClickLabel = "多选", onLongClick = onSelect),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(32.dp).background(
+                            if (selected) colors.surface else if (local) colors.primaryContainer else colors.tertiaryContainer,
+                            RoundedCornerShape(10.dp),
+                        ), contentAlignment = Alignment.Center) {
+                            Icon(if (local) Icons.Filled.PhoneAndroid else Icons.Filled.LaptopWindows, null,
+                                modifier = Modifier.size(18.dp), tint = if (local) colors.primary else colors.onTertiaryContainer)
                         }
-                        append(row.text.substring(offset))
-                        highlightMatches(row.text, query)
+                        Column(Modifier.weight(1f).padding(start = 9.dp, top = 4.dp, bottom = 4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(markedText(row.deviceName, query), modifier = Modifier.weight(1f, fill = false),
+                                    maxLines = if (query.isNotEmpty() && row.deviceName.contains(query, ignoreCase = true)) Int.MAX_VALUE else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleSmall, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                if (!stackTime) Text(time, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1, color = colors.onSurfaceVariant)
+                            }
+                            if (stackTime) Text(time, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                        if (selecting) {
+                            Icon(if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                null, Modifier.padding(horizontal = 8.dp).size(24.dp),
+                                tint = if (selected) colors.primary else colors.outline)
+                        } else {
+                            if (!row.text.isNullOrBlank() && !largeType) IconButton(onClick = { onCopy(row.text) }, modifier = Modifier.size(42.dp)) {
+                                Icon(Icons.Filled.ContentCopy, stringResource(R.string.copy), Modifier.size(18.dp),
+                                    tint = colors.onSurfaceVariant)
+                            }
+                            IconButton(onClick = onFavorite, modifier = Modifier.size(42.dp)) {
+                                Icon(if (row.favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                                    contentDescription = if (row.favorite) "取消收藏" else "收藏到本机",
+                                    modifier = Modifier.size(22.dp),
+                                    tint = if (row.favorite) warmAccent() else colors.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { menu = true }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Filled.MoreHoriz, contentDescription = "更多操作", tint = colors.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
-                val visibleText = remember(linkedText, query, expanded, overflowing) {
-                    if (overflowing && !expanded) searchExcerpt(linkedText, query) else linkedText
+                if (menu) ActionSheet(row.deviceName, time, onDismiss = { menu = false }) {
+                    SheetAction(Icons.Outlined.Checklist, "多选", "长按设备名") { menu = false; onSelect() }
+                    if (onContext != null) SheetAction(Icons.Filled.MyLocation, "查看上下文") { menu = false; onContext() }
+                    if (!row.text.isNullOrBlank()) {
+                        SheetAction(Icons.Filled.ContentCopy, stringResource(R.string.copy), "右滑") { menu = false; onCopy(row.text) }
+                        val urls = remember(row.text) { messageLinks(row.text).map { it.url }.distinct() }
+                        if (urls.isNotEmpty() && urls.singleOrNull() != row.text) {
+                            SheetAction(Icons.Filled.Link, if (urls.size == 1) "复制链接" else "复制全部链接") {
+                                menu = false
+                                onCopy(urls.joinToString("\n"))
+                            }
+                        }
+                        SheetAction(Icons.Outlined.IosShare, "分享文字") { menu = false; onShareText(row.text) }
+                    }
+                    SheetAction(if (row.favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                        if (row.favorite) "取消收藏" else "收藏到本机", "左滑") { menu = false; onFavorite() }
+                    if (files.size > 1 && !batchActive && !sourceFailure) {
+                        SheetAction(Icons.Outlined.IosShare, "分享全部附件") { menu = false; onShareAll() }
+                    }
+                    if (batchActive || (!local && files.size > 1)) {
+                        SheetAction(if (batchActive) Icons.Filled.Close else Icons.Filled.Download,
+                            if (batchActive) "取消批量下载" else "下载全部附件") { menu = false; onDownloadAll() }
+                    }
+                    SheetAction(Icons.Filled.DeleteOutline, if (row.jobState == null) "删除投递" else "移除待发送投递",
+                        destructive = true) { menu = false; onDeleteRequest() }
                 }
-                SelectionContainer {
-                    Text(
-                        visibleText,
-                        maxLines = if (expanded) Int.MAX_VALUE else 5,
-                        overflow = TextOverflow.Ellipsis,
-                        onTextLayout = { if (!expanded && visibleText === linkedText) overflowing = it.hasVisualOverflow },
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(top = 3.dp),
-                    )
+                val separateStatus = largeType && (row.jobState == "failed" || row.jobState == "retry_wait")
+                if (separateStatus) StatusText(row, Modifier)
+                if (row.jobState != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!separateStatus) StatusText(row, if (row.jobState == "retry_wait") Modifier.weight(1f) else Modifier)
+                    if (row.jobState == "uploading" && (row.jobBytesTotal ?: 0) > 0) {
+                        LinearProgressIndicator(
+                            progress = { ((row.jobBytesDone ?: 0).toFloat() / row.jobBytesTotal!!).coerceIn(0f, 1f) },
+                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                        )
+                    }
+                    if ((row.jobState == "failed" && !sourceFailure) || row.jobState == "retry_wait") {
+                        if (row.jobState == "failed" && row.jobErrorCode == "AUTH")
+                            TextButton(onClick = onOpenSettings, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("检查设置") }
+                        TextButton(onClick = onRetryUpload, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text(if (row.jobState == "retry_wait") "立即重试" else stringResource(R.string.retry))
+                        }
+                    }
                 }
-                if (overflowing || expanded) {
-                    TextButton(onClick = { expanded = !expanded }) {
-                        Text(if (expanded) "收起" else "展开全文")
+                if (row.jobState == "failed") {
+                    val detail = if (sourceFailure) row.jobErrorMessage else null
+                    Text(detail ?: transferError(row.jobErrorCode), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                if (!row.text.isNullOrBlank()) {
+                    var expanded by rememberSaveable(row.id) { mutableStateOf(false) }
+                    var overflowing by rememberSaveable(row.id, row.text) { mutableStateOf(false) }
+                    val uriHandler = LocalUriHandler.current
+                    val linkColor = MaterialTheme.colorScheme.primary
+                    val linkedText = remember(row.text, query, linkColor, uriHandler) {
+                        buildAnnotatedString {
+                            var offset = 0
+                            messageLinks(row.text).forEach { link ->
+                                append(row.text.substring(offset, link.start))
+                                withLink(LinkAnnotation.Url(link.url,
+                                    styles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
+                                    linkInteractionListener = {
+                                        runCatching { uriHandler.openUri(link.url) }.onFailure {
+                                            android.widget.Toast.makeText(context, "无法打开链接", android.widget.Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                )) { append(row.text.substring(link.start, link.end)) }
+                                offset = link.end
+                            }
+                            append(row.text.substring(offset))
+                            highlightMatches(row.text, query)
+                        }
+                    }
+                    val visibleText = remember(linkedText, query, expanded, overflowing) {
+                        if (overflowing && !expanded) searchExcerpt(linkedText, query) else linkedText
+                    }
+                    SelectionContainer {
+                        Text(
+                            visibleText,
+                            maxLines = if (expanded) Int.MAX_VALUE else 5,
+                            overflow = TextOverflow.Ellipsis,
+                            onTextLayout = { if (!expanded && visibleText === linkedText) overflowing = it.hasVisualOverflow },
+                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 23.sp),
+                            modifier = Modifier.padding(top = 4.dp, end = 2.dp),
+                        )
+                    }
+                    if (overflowing || expanded) {
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(if (expanded) "收起" else "展开全文")
+                        }
+                    }
+                }
+                if (files.isNotEmpty()) Column(Modifier.padding(top = if (row.text.isNullOrBlank()) 5.dp else 11.dp)
+                    .clip(MaterialTheme.shapes.small).background(colors.surfaceVariant)) {
+                    files.forEachIndexed { index, file ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(start = 56.dp), thickness = 0.5.dp, color = colors.outlineVariant)
+                        FileCard(file, query, downloads[file.fileId], onOpen, onVersions, onDownload, onSaveCopy, onShare, onCancel, onCopy, selecting,
+                            onReselect = if (row.jobState != null) onReselect else null,
+                            stackAction = largeType || (file.versionNumber > 1 && narrow))
                     }
                 }
             }
-            files.forEach { file ->
-                FileCard(file, query, downloads[file.fileId], onOpen, onDownload, onSaveCopy, onShare, onCancel,
-                    onReselect = if (row.jobState != null) onReselect else null)
+            if (selecting) {
+                val label = row.text?.take(100) ?: files.firstOrNull()?.name.orEmpty()
+                Box(Modifier.matchParentSize().toggleable(value = selected, role = Role.Checkbox, onValueChange = { onSelect() })
+                    .semantics { contentDescription = "${row.deviceName}，$label" })
             }
         }
     }
 }
 
 @Composable
-private fun warmAccent() = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFFFFCA62) else Color(0xFF985600)
+private fun warmAccent() = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFFFFCA62) else Color(0xFFBE7400)
 
 @Composable
-private fun FileIcon(name: String, mime: String?) {
+internal fun FileIcon(name: String, mime: String?) {
     val colors = MaterialTheme.colorScheme
     val extension = name.substringAfterLast('.', "").lowercase()
     val (icon, color) = when {
@@ -851,86 +733,112 @@ private fun FileCard(
     query: String,
     percent: Int?,
     onOpen: (String) -> Unit,
+    onVersions: (String, Boolean) -> Unit,
     onDownload: (String) -> Unit,
     onSaveCopy: (String) -> Unit,
     onShare: (String) -> Unit,
     onCancel: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    selecting: Boolean,
     onReselect: (() -> Unit)?,
+    stackAction: Boolean,
 ) {
     var showMenu by remember(file.fileId) { mutableStateOf(false) }
-    val largeType = LocalDensity.current.fontScale > 1.3f
     val image = isPreviewImage(file.name, file.mime)
     val active = percent != null || file.state == FileStates.DOWNLOADING
     val issue = if (onReselect != null) file.sourceIssue() else null
     val ready = if (onReselect != null) issue == null else file.state == FileStates.CACHED || file.usableSource() != null
+    val context = LocalContext.current
+    val partial = remember(file.fileId, ready, active, file.state) {
+        if (ready || active || issue != null) 0L
+        else com.minidrop.app.sync.DownloadService.partialFile(context, file.fileId).length()
+    }
     val label = when (issue) {
         ErrorCodes.SOURCE_MISSING -> "副本已丢失"
         ErrorCodes.SOURCE_CHANGED -> "副本已修改"
-        else -> fileStateText(file)
+        else -> if (partial > 0) "已下载 ${formatFileSize(partial)}" else fileStateText(file)
     }
     val action = when {
         active -> percent?.let { "$it%" } ?: "准备中"
         issue != null -> "重新选择"
         ready -> if (image) "预览" else stringResource(R.string.open)
+        partial > 0 -> "继续下载"
         file.state == FileStates.FAILED -> stringResource(R.string.retry)
         image -> "下载图片"
         else -> "下载并打开"
     }
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(7.dp),
-        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-    ) {
-        Column {
-            if (image && issue == null) ImageThumbnail(file) { onOpen(file.fileId) }
-            Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    Modifier.weight(1f).combinedClickable(enabled = !active, role = Role.Button, onClickLabel = action,
-                        onLongClickLabel = "更多文件操作", onLongClick = { showMenu = true },
-                        onClick = { if (issue != null) onReselect?.invoke() else onOpen(file.fileId) },
-                    ).padding(start = 10.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FileIcon(file.name, file.mime)
-                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                        Text(markedText(file.name, query), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = if (query.isNotEmpty() && file.name.contains(query, ignoreCase = true)) Int.MAX_VALUE else 2,
-                            overflow = TextOverflow.Ellipsis)
+    Column(Modifier.fillMaxWidth()) {
+        if (image && ready && issue == null) ImageThumbnail(file) { onOpen(file.fileId) }
+        Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).combinedClickable(enabled = !active, role = Role.Button, onClickLabel = action,
+                    onLongClickLabel = "更多文件操作", onLongClick = { showMenu = true },
+                    onClick = { if (issue != null) onReselect?.invoke() else onOpen(file.fileId) },
+                ).padding(start = 10.dp, end = 2.dp, top = 11.dp, bottom = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(36.dp).background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center) { FileIcon(file.name, file.mime) }
+                Column(Modifier.weight(1f).padding(start = 10.dp, end = 6.dp)) {
+                    Text(markedText(file.name, query), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = if (query.isNotEmpty() && file.name.contains(query, ignoreCase = true)) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (file.versionNumber > 1) {
+                            Row(Modifier.padding(end = 5.dp).clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .clickable(!selecting, role = Role.Button, onClickLabel = "展开版本历史") { onVersions(file.fileId, false) }
+                                .padding(start = 6.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text("v${file.versionNumber}", style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                                Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
                         Text(
                             listOf(formatFileSize(file.size), label).filter { it.isNotBlank() }.joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = if (issue != null || file.state == FileStates.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (largeType) Text(action, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     }
-                    if (!largeType) Text(action, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    if (stackAction && !selecting) Text(action, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 }
-                if (active) {
-                    IconButton(onClick = { onCancel(file.fileId) }, enabled = percent != null) {
-                        Icon(Icons.Filled.Close, contentDescription = "取消下载 " + file.name)
-                    }
-                } else if (issue == null) {
-                    IconButton(onClick = { onShare(file.fileId) }) {
-                        Icon(Icons.Filled.Share, contentDescription = "分享文件 " + file.name)
-                    }
+                if (!stackAction && !selecting) Text(action, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary, modifier = Modifier.background(MaterialTheme.colorScheme.primaryContainer,
+                        RoundedCornerShape(16.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
+            }
+            if (active && !selecting) {
+                IconButton(onClick = { onCancel(file.fileId) }, enabled = percent != null) {
+                    Icon(Icons.Filled.Pause, contentDescription = "暂停下载 " + file.name)
+                }
+            } else if (issue == null && !selecting) {
+                IconButton(onClick = { onShare(file.fileId) }, modifier = Modifier.size(42.dp)) {
+                    Icon(Icons.Outlined.IosShare, contentDescription = "分享文件 " + file.name,
+                        modifier = Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (percent != null) LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
-            if (showMenu) DropdownMenu(expanded = true, onDismissRequest = { showMenu = false }) {
-                val clipboard = LocalContext.current.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                if (!ready && issue == null) DropdownMenuItem(text = { Text("仅下载") }, leadingIcon = { Icon(Icons.Filled.Download, null) },
-                    onClick = { showMenu = false; onDownload(file.fileId) })
-                if (issue == null) DropdownMenuItem(text = { Text("另存副本…") }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
-                    onClick = { showMenu = false; onSaveCopy(file.fileId) })
-                if (issue == null) DropdownMenuItem(text = { Text("分享文件") }, leadingIcon = { Icon(Icons.Filled.Share, null) },
-                    onClick = { showMenu = false; onShare(file.fileId) })
-                DropdownMenuItem(text = { Text("复制文件名") }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
-                    onClick = { showMenu = false; clipboard.setPrimaryClip(ClipData.newPlainText("MiniDrop", file.name)) })
+        }
+        if (percent != null) LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+        if (showMenu) ActionSheet(file.name, formatFileSize(file.size), onDismiss = { showMenu = false }) {
+            SheetAction(Icons.Filled.History, "版本历史", "v${file.versionNumber}") {
+                showMenu = false; onVersions(file.fileId, false)
             }
+            if (onReselect == null) SheetAction(Icons.Filled.Upload, "回传新版") {
+                showMenu = false; onVersions(file.fileId, true)
+            }
+            if (!ready && issue == null) SheetAction(Icons.Filled.Download, "仅下载") {
+                showMenu = false; onDownload(file.fileId)
+            }
+            if (issue == null) {
+                SheetAction(Icons.Filled.SaveAlt, "另存副本…") { showMenu = false; onSaveCopy(file.fileId) }
+                SheetAction(Icons.Outlined.IosShare, "分享文件") { showMenu = false; onShare(file.fileId) }
+            }
+            SheetAction(Icons.Filled.ContentCopy, "复制文件名") { showMenu = false; onCopy(file.name) }
         }
     }
 }
 
-private fun formatFileSize(bytes: Long): String = when {
+internal fun formatFileSize(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 -> String.format(java.util.Locale.getDefault(), "%.1f GB", bytes / (1024.0 * 1024 * 1024))
     bytes >= 1024L * 1024 -> String.format(java.util.Locale.getDefault(), "%.1f MB", bytes / (1024.0 * 1024))
     bytes >= 1024L -> String.format(java.util.Locale.getDefault(), "%.1f KB", bytes / 1024.0)

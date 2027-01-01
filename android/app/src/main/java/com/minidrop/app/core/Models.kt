@@ -33,6 +33,7 @@ object RejectReasons {
     const val BAD_CREATED_AT = "BAD_CREATED_AT"
     const val TEXT_TOO_LONG = "TEXT_TOO_LONG"
     const val TOO_MANY_FILES = "TOO_MANY_FILES"
+    const val BAD_FILE_VERSION = "BAD_FILE_VERSION"
     const val BAD_FILE_ID = "BAD_FILE_ID"
     const val DUP_FILE_ID = "DUP_FILE_ID"
     const val BAD_FILE_NAME = "BAD_FILE_NAME"
@@ -48,6 +49,7 @@ object Limits {
     const val MAX_FILES = 50
     const val MAX_NAME_BYTES = 200
     const val MAX_MIME_CHARS = 127
+    const val CHUNK_SIZE = 8 * 1024 * 1024
     const val DEFAULT_MAX_FILE_BYTES = 500L * 1024 * 1024
 }
 
@@ -57,6 +59,9 @@ data class RemoteFile(
     val size: Long,
     val mime: String?,
     val sha256: String?,
+    val versionRoot: String? = null,
+    val versionNumber: Int = 1,
+    val chunkSize: Int = 0,
 )
 
 data class RemoteMessage(

@@ -100,8 +100,9 @@ public sealed class MaintenanceService(
                 {
                     var allDeleted = true;
                     foreach (var f in parsed.Message.Files)
+                    foreach (var path in RemotePaths.FileParts(f.Id, f.Size, f.ChunkSize))
                     {
-                        var del = await client.DeleteAsync(RemotePaths.FilePath(f.Id)).ConfigureAwait(false);
+                        var del = await client.DeleteAsync(path).ConfigureAwait(false);
                         if (!del.Ok) allDeleted = false;
                     }
                     if (!allDeleted)
@@ -218,9 +219,10 @@ public sealed class DeleteService(
         // 4) DELETE 文件（404 视为成功）
         var allFilesOk = true;
         foreach (var f in fileRows)
+        foreach (var path in RemotePaths.FileParts(f.FileId, f.Size, f.ChunkSize))
         {
             ct.ThrowIfCancellationRequested();
-            var del = await client.DeleteAsync(RemotePaths.FilePath(f.FileId)).ConfigureAwait(false);
+            var del = await client.DeleteAsync(path).ConfigureAwait(false);
             if (!del.Ok)
                 allFilesOk = false;
         }
@@ -249,93 +251,125 @@ public sealed class DownloadService(
     public readonly record struct DownloadResult(DownloadStep Step, string? ErrorText)
     {
         public DavStatus? RemoteStatus { get; init; }
+        internal string? SavedPath { get; init; }
+        internal long ModifiedAt { get; init; }
     }
 
     public async Task<DownloadResult> DownloadAsync(string fileId, CancellationToken ct, IProgress<long>? progress = null)
     {
         var file = _files.Get(fileId);
-        if (file is null)
-            return new(DownloadStep.Failed, "文件不存在");
+        if (file is null) return new(DownloadStep.Failed, "文件不存在");
+        if (HasCachedCopy(file)) return new(DownloadStep.AlreadyCached, null);
 
-        if (HasCachedCopy(file))
-            return new(DownloadStep.AlreadyCached, null);
+        transfers.CancelDownload(fileId);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, transfers.RegisterDownload(fileId));
+        try
+        {
+            _files.SetState(fileId, FileStates.Downloading);
+            var result = await FetchCopyAsync(file, linked.Token, progress).ConfigureAwait(false);
+            if (result.SavedPath is { } path)
+            {
+                _files.SetCached(fileId, path, result.ModifiedAt);
+                log.Info("download", "cached");
+            }
+            else
+                _files.SetState(fileId, result.ErrorText is null ? FileStates.Remote : FileStates.Failed);
+            return result;
+        }
+        finally
+        {
+            transfers.CompleteDownload(fileId);
+        }
+    }
 
+    // 恢复必须取回当时投递的内容。原件和下载件都可能已被用户编辑。
+    public async Task<SendResult> RestoreVersionAsync(string fileId, SendService send, CancellationToken ct,
+        IProgress<long>? progress = null)
+    {
+        var file = _files.Get(fileId);
+        if (file is null) return SendResult.Fail("文件已删除或过期");
+        if (file.Size > options().MaxFileBytes) return SendResult.Fail("文件超过当前单文件上限");
+        var copy = await FetchCopyAsync(file, ct, progress).ConfigureAwait(false);
+        if (copy.SavedPath is not { } path) return SendResult.Fail(copy.ErrorText ?? "已取消恢复");
+        return await send.EnqueueFilesAsync([path], $"从 v{file.VersionNumber} 恢复", fileId, keepName: true)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<DownloadResult> FetchCopyAsync(FileRow file, CancellationToken ct, IProgress<long>? progress)
+    {
         var dir = options().DownloadDir;
         if (string.IsNullOrEmpty(dir))
             return new(DownloadStep.Failed, "未设置下载目录");
 
         var partPath = Path.Combine(dir, file.FileId + ".part");
-        transfers.CancelDownload(fileId);
-        var regCt = transfers.RegisterDownload(fileId);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, regCt);
         try
         {
+            ct.ThrowIfCancellationRequested();
             Directory.CreateDirectory(dir);
-            _files.SetState(fileId, FileStates.Downloading);
-            await using var part = File.Create(partPath);
+            await using var part = new FileStream(partPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+            if (part.Length > file.Size) part.SetLength(0);
+            part.Position = part.Length;
+            if (part.Position > 0) progress?.Report(part.Position);
             using var client = dav();
-            var result = await client.GetStreamAsync(
-                RemotePaths.FilePath(file.FileId), part, file.Size, progress, linked.Token).ConfigureAwait(false);
-            await part.FlushAsync(linked.Token).ConfigureAwait(false);
-            part.Close();
-
-            if (!result.Ok)
+            while (part.Position < file.Size || file.Size == 0)
             {
-                Cleanup(partPath);
-                _files.SetState(fileId, FileStates.Failed);
-                var reason = result.Status switch
+                var start = file.ChunkSize == 0 ? 0 : part.Position / file.ChunkSize * file.ChunkSize;
+                var length = file.ChunkSize == 0 ? file.Size : Math.Min(file.ChunkSize, file.Size - start);
+                var remotePath = RemotePaths.PartPath(file.FileId, start, file.ChunkSize);
+                var result = await client.GetStreamAsync(remotePath, part, length, progress, ct, start).ConfigureAwait(false);
+                if (!result.Ok)
                 {
-                    DavStatus.AuthError => "账号或应用密码不可用",
-                    DavStatus.NotFound => "云端找不到附件，请刷新投递箱",
-                    DavStatus.RateLimited => "下载请求过于频繁，请稍后再试",
-                    DavStatus.QuotaError => "账户空间或流量不足",
-                    DavStatus.ServerError => "服务器暂时不可用，请稍后重试",
-                    DavStatus.NetworkError => "下载中断，请检查网络后重试",
-                    _ => "下载失败，请重试",
-                };
-                return new(DownloadStep.Failed, reason) { RemoteStatus = result.Status };
+                    if (result.Status == DavStatus.ProtocolError || result.HttpStatusCode == 416)
+                        part.SetLength(start);
+                    part.Close();
+                    RemoveEmptyPart(partPath);
+                    var reason = result.Status switch
+                    {
+                        DavStatus.AuthError => "账号或应用密码不可用",
+                        DavStatus.NotFound => "云端找不到附件，请刷新投递箱",
+                        DavStatus.RateLimited => "下载请求过于频繁，请稍后再试",
+                        DavStatus.QuotaError => "账户空间或流量不足",
+                        DavStatus.ServerError => "服务器暂时不可用，请稍后重试",
+                        DavStatus.NetworkError => "下载中断，重试可继续下载",
+                        _ => "下载失败，请重试",
+                    };
+                    return new(DownloadStep.Failed, reason) { RemoteStatus = result.Status };
+                }
+                if (file.Size == 0) break;
             }
+            await part.FlushAsync(ct).ConfigureAwait(false);
+            part.Close();
 
             // 校验 size 与 sha256
             var fi = new FileInfo(partPath);
             if (fi.Length != file.Size)
             {
                 Cleanup(partPath);
-                _files.SetState(fileId, FileStates.Failed);
                 return new(DownloadStep.Failed, "文件校验失败，请重试");
             }
             if (file.Sha256 is not null)
             {
-                var actual = Convert.ToHexString(await ComputeShaAsync(partPath, linked.Token).ConfigureAwait(false)).ToLowerInvariant();
+                var actual = Convert.ToHexString(await ComputeShaAsync(partPath, ct).ConfigureAwait(false)).ToLowerInvariant();
                 if (actual != file.Sha256)
                 {
                     Cleanup(partPath);
-                    _files.SetState(fileId, FileStates.Failed);
                     return new(DownloadStep.Failed, "文件校验失败，请重试");
                 }
             }
 
-            linked.Token.ThrowIfCancellationRequested();
+            ct.ThrowIfCancellationRequested();
             var finalPath = MovePartToUniquePath(partPath, dir, file.Name);
-            _files.SetCached(fileId, finalPath, fi.LastWriteTimeUtc.Ticks);
-            log.Info("download", "cached");
-            return new(DownloadStep.Completed, null);
+            return new(DownloadStep.Completed, null) { SavedPath = finalPath, ModifiedAt = fi.LastWriteTimeUtc.Ticks };
         }
         catch (OperationCanceledException)
         {
-            Cleanup(partPath);
-            _files.SetState(fileId, FileStates.Remote);
+            RemoveEmptyPart(partPath);
             return new(DownloadStep.Failed, null);
         }
         catch (Exception)
         {
-            Cleanup(partPath);
-            _files.SetState(fileId, FileStates.Failed);
+            RemoveEmptyPart(partPath);
             return new(DownloadStep.Failed, "下载失败，请重试");
-        }
-        finally
-        {
-            transfers.CompleteDownload(fileId);
         }
     }
 
@@ -348,8 +382,9 @@ public sealed class DownloadService(
     }
 
     // 编辑过的下载件和旧版未记录修改时间的文件保留在本机。
-    internal static void RemoveUnchangedCopy(FileRow file)
+    internal static void RemoveUnchangedCopy(FileRow file, string downloadDir)
     {
+        if (!string.IsNullOrEmpty(downloadDir)) Cleanup(Path.Combine(downloadDir, file.FileId + ".part"));
         if (file.CacheModifiedAt is null) return;
         try { if (HasCachedCopy(file)) File.Delete(file.CachePath!); }
         catch (IOException) { }
@@ -397,7 +432,7 @@ public sealed class DownloadService(
         return safe.Length == 0 ? "file" : safe;
     }
 
-    private static string MovePartToUniquePath(string partPath, string dir, string displayName)
+    public static string MovePartToUniquePath(string partPath, string dir, string displayName)
     {
         var safeName = BuildCacheName(displayName);
         for (var index = 0; index < 10_000; index++)
@@ -436,6 +471,13 @@ public sealed class DownloadService(
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
+
+    private static void RemoveEmptyPart(string path)
+    {
+        try { if (new FileInfo(path) is { Exists: true, Length: 0 }) File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 
     private static void Cleanup(string partPath)
     {
@@ -476,7 +518,7 @@ public sealed class StartupRecovery(Database db, Func<AppOptions> options)
             {
                 var files = _files.GetByMessage(id);
                 db.Write(tx => _messages.DeleteCascade(tx, id));
-                foreach (var f in files) DownloadService.RemoveUnchangedCopy(f);
+                foreach (var f in files) DownloadService.RemoveUnchangedCopy(f, options().DownloadDir);
                 removed++;
             }
         }

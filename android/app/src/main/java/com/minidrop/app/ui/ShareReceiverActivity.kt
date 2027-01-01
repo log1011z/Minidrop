@@ -7,9 +7,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,12 +16,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.minidrop.app.MiniDropApp
 import com.minidrop.app.core.Limits
-import com.minidrop.app.sync.Staging
 import com.minidrop.app.sync.SendResult
+import com.minidrop.app.sync.Staging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 分享接收（§10.3）：SEND / SEND_MULTIPLE。
@@ -144,12 +141,12 @@ internal fun ShareProgress(
     Box(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), contentAlignment = Alignment.Center) {
         Surface(
             modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
+            shape = MaterialTheme.shapes.large,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Column(Modifier.padding(22.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.UploadFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    MiniDropLogo()
                     Text("分享到 MiniDrop", style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 10.dp))
                 }
@@ -162,7 +159,7 @@ internal fun ShareProgress(
                 }
                 Row(Modifier.align(Alignment.End).padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onCancel, enabled = !committing) { Text(if (onConvert == null) "取消分享" else "取消") }
-                    if (onConvert != null) Button(onClick = onConvert, shape = RoundedCornerShape(8.dp)) { Text("转为 TXT 并发送") }
+                    if (onConvert != null) Button(onClick = onConvert, shape = MaterialTheme.shapes.small) { Text("转为 TXT 并发送") }
                 }
             }
         }

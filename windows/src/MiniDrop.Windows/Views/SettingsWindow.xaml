@@ -10,6 +10,18 @@
         <WindowChrome CaptionHeight="36" ResizeBorderThickness="5" GlassFrameThickness="0" UseAeroCaptionButtons="False" />
     </WindowChrome.WindowChrome>
     <Window.Resources>
+        <CornerRadius x:Key="ControlCornerRadius">9</CornerRadius>
+        <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+            <Style.Resources>
+                <CornerRadius x:Key="ControlCornerRadius">5</CornerRadius>
+            </Style.Resources>
+        </Style>
+        <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+            <Setter Property="MinHeight" Value="35" />
+        </Style>
+        <Style TargetType="PasswordBox" BasedOn="{StaticResource {x:Type PasswordBox}}">
+            <Setter Property="MinHeight" Value="35" />
+        </Style>
         <Style x:Key="Section" TargetType="TextBlock">
             <Setter Property="FontSize" Value="22" />
             <Setter Property="FontWeight" Value="SemiBold" />
@@ -17,6 +29,7 @@
         </Style>
         <Style x:Key="Field" TargetType="TextBlock">
             <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Margin" Value="0,0,0,5" />
         </Style>
         <Style x:Key="Hint" TargetType="TextBlock" BasedOn="{StaticResource Secondary}">
@@ -35,10 +48,10 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ContentControl">
                         <DockPanel Margin="0,3,0,3">
-                            <Border DockPanel.Dock="Right" CornerRadius="4" Padding="8,3" Margin="8,0,0,0"
+                            <Border DockPanel.Dock="Right" CornerRadius="7" Padding="9,3" Margin="8,0,0,0"
                                     BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1"
-                                    Background="{DynamicResource SubtleFillColorSecondaryBrush}">
-                                <TextBlock Text="{TemplateBinding Tag}" FontSize="12" />
+                                    Background="{StaticResource BlueTint}">
+                                <TextBlock Text="{TemplateBinding Tag}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}" />
                             </Border>
                             <TextBlock Text="{TemplateBinding Content}" TextWrapping="Wrap" VerticalAlignment="Center" />
                         </DockPanel>
@@ -47,15 +60,17 @@
             </Setter>
         </Style>
         <Style x:Key="SettingsItem" TargetType="ListBoxItem">
+            <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocusRing}" />
             <Setter Property="Margin" Value="0,2" />
             <Setter Property="Height" Value="40" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="Item" Background="Transparent" CornerRadius="5">
+                        <Border x:Name="Item" Background="Transparent" CornerRadius="11" BorderBrush="Transparent" BorderThickness="1">
                             <DockPanel>
-                                <Border x:Name="Marker" Width="3" Height="18" CornerRadius="2" />
-                                <TextBlock Style="{StaticResource Glyph}" Margin="12,0,10,0" Text="{TemplateBinding Tag}" />
+                                <TextBlock Style="{StaticResource Glyph}" Margin="13,0,10,0" FontSize="16" Text="{TemplateBinding Tag}" />
                                 <ContentPresenter VerticalAlignment="Center" />
                             </DockPanel>
                         </Border>
@@ -64,8 +79,10 @@
                                 <Setter TargetName="Item" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="Item" Property="Background" Value="{DynamicResource ControlAltFillColorQuarternaryBrush}" />
-                                <Setter TargetName="Marker" Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+                                <Setter TargetName="Item" Property="Background" Value="{DynamicResource LayerFillColorAltBrush}" />
+                                <Setter TargetName="Item" Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource AccentTextFillColorPrimaryBrush}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -83,8 +100,8 @@
         </Grid.RowDefinitions>
         <DockPanel>
             <Button DockPanel.Dock="Right" Style="{StaticResource CloseCaptionButton}" Click="Cancel_Click" VerticalAlignment="Top" />
-            <Image Source="pack://application:,,,/MiniDrop.Windows;component/app.ico" Width="18" Height="18" Margin="17,0,9,0" RenderOptions.BitmapScalingMode="HighQuality" />
-            <TextBlock Text="MiniDrop 设置" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <Image Source="pack://application:,,,/MiniDrop.Windows;component/app.ico" Width="21" Height="21" Margin="17,0,9,0" RenderOptions.BitmapScalingMode="HighQuality" />
+            <TextBlock Text="MiniDrop 设置" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
         </DockPanel>
         <Grid Grid.Row="1" Margin="12,2,14,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="134" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
@@ -121,7 +138,9 @@
                                            Margin="12,0" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Grid>
                             <TextBlock Text="坚果云用户可在网页版的「安全选项」中生成应用密码。" Style="{StaticResource Hint}" />
-                            <Button Click="TestConnection_Click" HorizontalAlignment="Left" Margin="0,18,0,0" Padding="14,5">
+                            <CheckBox x:Name="ProxyChoice" Content="使用系统代理连接 WebDAV" IsChecked="{Binding UseSystemProxy}" Margin="0,9,0,0"
+                                      ToolTip="关闭时直接连接，不影响系统设置" />
+                            <Button Style="{StaticResource TintedButton}" FontSize="13" MinHeight="34" Click="TestConnection_Click" HorizontalAlignment="Left" Margin="0,10,0,0" Padding="14,5">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="&#xE703;" Style="{StaticResource Glyph}" Margin="0,0,8,0" />
                                     <TextBlock Text="测试连接" />
@@ -146,7 +165,7 @@
                                 </StackPanel>
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="外观" Style="{StaticResource Field}" />
-                                    <ComboBox x:Name="ThemeChoice" SelectedValue="{Binding Theme}" SelectedValuePath="Tag" AutomationProperties.Name="外观">
+                                    <ComboBox x:Name="ThemeChoice" MinHeight="35" SelectedValue="{Binding Theme}" SelectedValuePath="Tag" AutomationProperties.Name="外观">
                                         <ComboBoxItem Tag="System" Content="跟随系统" />
                                         <ComboBoxItem Tag="Light" Content="浅色" />
                                         <ComboBoxItem Tag="Dark" Content="深色" />
@@ -155,7 +174,7 @@
                             </Grid>
                             <TextBlock Text="下载目录" Style="{StaticResource Field}" Margin="0,13,0,5" />
                             <DockPanel>
-                                <Button Content="浏览" DockPanel.Dock="Right" Click="BrowseDownloadDir_Click" Margin="8,0,0,0" />
+                                <Button Content="浏览" Style="{StaticResource ActionButton}" DockPanel.Dock="Right" Click="BrowseDownloadDir_Click" Margin="8,0,0,0" />
                                 <TextBox Text="{Binding DownloadDir, UpdateSourceTrigger=PropertyChanged}" ToolTip="{Binding DownloadDir}" AutomationProperties.Name="下载目录" />
                             </DockPanel>
                             <DockPanel Margin="0,13,0,0">
@@ -165,6 +184,7 @@
                                 <TextBlock Text="单文件大小上限" VerticalAlignment="Center" FontSize="13" />
                             </DockPanel>
                             <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,15,0,9" />
+                            <CheckBox x:Name="StartupChoice" Content="开机自启，登录后静默驻留托盘" IsChecked="{Binding StartWithWindows}" />
                             <CheckBox Content="使用 Ctrl+Enter 发送，Enter 换行" IsChecked="{Binding SendWithCtrlEnter}" />
                             <CheckBox Content="加入发送队列时通知" IsChecked="{Binding NotifyOnSendSuccess}" />
                             <CheckBox Content="发送失败时通知" IsChecked="{Binding NotifyOnSendFailure}" />
@@ -184,12 +204,12 @@
                             <TextBlock Text="清理过期投递" FontWeight="SemiBold" />
                             <TextBlock Style="{StaticResource Hint}" Text="清理服务器上已满 90 天的投递和附件。收藏也会到期，本机原文件保留。" />
                             <TextBlock Text="{Binding MaintenanceInfo}" Style="{StaticResource Hint}" />
-                            <Button Content="清理远端记录" Click="MaintainRemote_Click" HorizontalAlignment="Left"
+                            <Button Content="清理远端记录" Style="{StaticResource ActionButton}" Click="MaintainRemote_Click" HorizontalAlignment="Left"
                                     IsEnabled="{Binding CanMaintain}" Margin="0,14,0,0" />
                             <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,20" />
                             <TextBlock Text="重试异常记录" FontWeight="SemiBold" />
                             <TextBlock Style="{StaticResource Hint}" Text="清除连续读取失败的标记。下次刷新时会重新尝试读取这些投递。" />
-                            <Button Content="清除失败标记" Click="RetryRejected_Click" HorizontalAlignment="Left" Margin="0,14,0,0" />
+                            <Button Content="清除失败标记" Style="{StaticResource ActionButton}" Click="RetryRejected_Click" HorizontalAlignment="Left" Margin="0,14,0,0" />
                         </StackPanel>
                         <StackPanel x:Name="ShortcutPanel">
                             <StackPanel.Style>
@@ -207,6 +227,7 @@
                             <ContentControl Style="{StaticResource Shortcut}" Content="按标签顺序切换分类" Tag="Ctrl+1 至 6" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="刷新投递" Tag="F5" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="切换列表和输入框" Tag="F6" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="局域网直传" Tag="Ctrl+L" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="打开下载目录" Tag="Ctrl+J" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="打开设置" Tag="Ctrl+," />
                             <ContentControl Style="{StaticResource Shortcut}" Content="查看快捷键" Tag="F1" />
@@ -218,6 +239,9 @@
                             <ContentControl Style="{StaticResource Shortcut}" Content="展开时发送" Tag="Ctrl+Enter" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="换行" Tag="Shift+Enter" />
                             <TextBlock Text="选中卡片后" Style="{StaticResource ShortcutGroup}" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="多选或连续选择投递" Tag="Ctrl / Shift + 单击" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="全选列表中已加载的投递" Tag="Ctrl+A" />
+                            <ContentControl Style="{StaticResource Shortcut}" Content="退出多选，保留草稿" Tag="Esc" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="选择上一条或下一条" Tag="↑ / ↓" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="展开或收起长文" Tag="空格" />
                             <ContentControl Style="{StaticResource Shortcut}" Content="复制全文或唯一附件" Tag="Ctrl+C" />
@@ -238,10 +262,10 @@
                 </ScrollViewer>
             </Border>
         </Grid>
-        <DockPanel Grid.Row="2" Margin="18,14,14,16">
-            <Button Content="保存" DockPanel.Dock="Right" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"
+        <DockPanel Grid.Row="2" Margin="18,12,14,14">
+            <Button Content="保存" DockPanel.Dock="Right" IsDefault="True" Style="{StaticResource PrimaryButton}"
                     Click="Save_Click" MinWidth="88" Margin="8,0,0,0" VerticalAlignment="Center" />
-            <Button Content="取消" IsCancel="True" DockPanel.Dock="Right" Click="Cancel_Click" MinWidth="88" VerticalAlignment="Center" />
+            <Button Content="取消" Style="{StaticResource ActionButton}" IsCancel="True" DockPanel.Dock="Right" Click="Cancel_Click" MinWidth="88" VerticalAlignment="Center" />
             <TextBlock Text="{Binding TestResult}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0" FontSize="13" AutomationProperties.LiveSetting="Polite">
                 <TextBlock.Style>
                     <Style TargetType="TextBlock">

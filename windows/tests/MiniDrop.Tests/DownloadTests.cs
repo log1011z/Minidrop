@@ -10,9 +10,9 @@ public class DownloadTests : IDisposable
     private readonly AppHarness _h = new();
     private readonly CancellationToken _ct = CancellationToken.None;
 
-    private async Task<(string MessageId, string FileId, byte[] Content)> SeedIncomingFile()
+    private async Task<(string MessageId, string FileId, byte[] Content)> SeedIncomingFile(int size = 2048)
     {
-        var content = AppHarness.Bytes(2048, 0x3C);
+        var content = AppHarness.Bytes(size, 0x3C);
         var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)).ToLowerInvariant();
         var fileId = Guid.NewGuid().ToString("D");
         var id = Ulid.New();
@@ -107,7 +107,7 @@ public class DownloadTests : IDisposable
         var (step, _) = await _h.Download.DownloadAsync(fileId, cts.Token);
         Assert.Equal(DownloadService.DownloadStep.Failed, step);
         Assert.Equal(FileStates.Remote, _h.Files.Get(fileId)!.State);
-        Assert.Empty(Directory.GetFiles(_h.Options.DownloadDir, "*.part"));
+        Assert.False(File.Exists(Path.Combine(_h.Options.DownloadDir, fileId + ".part")));
     }
 
     private sealed class CancelOnProgress(CancellationTokenSource cancel) : IProgress<long>
@@ -121,9 +121,9 @@ public class DownloadTests : IDisposable
     }
 
     [Fact]
-    public async Task Download_CancelAfterProgress_CanRetryFromRemote()
+    public async Task Download_CancelAfterProgress_ResumesFromSavedOffset()
     {
-        var (_, fileId, content) = await SeedIncomingFile();
+        var (_, fileId, content) = await SeedIncomingFile(512 * 1024);
         using var cancel = new CancellationTokenSource();
         var progress = new CancelOnProgress(cancel);
         var result = await _h.Download.DownloadAsync(fileId, cancel.Token, progress);
@@ -133,11 +133,90 @@ public class DownloadTests : IDisposable
         Assert.Null(result.ErrorText);
         Assert.Equal(FileStates.Remote, _h.Files.Get(fileId)!.State);
         Assert.False(_h.Transfers.IsDownloading(fileId));
-        Assert.Empty(Directory.GetFiles(_h.Options.DownloadDir));
+        var part = Assert.Single(Directory.GetFiles(_h.Options.DownloadDir, "*.part"));
+        Assert.Equal(progress.Bytes, new FileInfo(part).Length);
 
         var retry = await _h.Download.DownloadAsync(fileId, _ct);
+        Assert.Equal($"bytes={progress.Bytes}-", _h.Server.LastRange);
+        Assert.False(File.Exists(part));
         Assert.Equal(DownloadService.DownloadStep.Completed, retry.Step);
         Assert.Equal(content, await File.ReadAllBytesAsync(_h.Files.Get(fileId)!.CachePath!));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InterruptedDownload_ResumesOrReplacesTheEntireObject(bool ignoresRange)
+    {
+        var (_, id, content) = await SeedIncomingFile();
+        _h.Server.InterruptAfter = 731;
+        var interrupted = await _h.Download.DownloadAsync(id, _ct);
+        Assert.Equal(DownloadService.DownloadStep.Failed, interrupted.Step);
+        var part = Path.Combine(_h.Options.DownloadDir, id + ".part");
+        Assert.Equal(731, new FileInfo(part).Length);
+        _h.Server.InterruptAfter = null;
+        _h.Server.IgnoreRange = ignoresRange;
+        var retry = await _h.Download.DownloadAsync(id, _ct);
+        Assert.Equal("bytes=731-", _h.Server.LastRange);
+        Assert.Equal(DownloadService.DownloadStep.Completed, retry.Step);
+        Assert.Equal(content, await File.ReadAllBytesAsync(_h.Files.Get(id)!.CachePath!));
+    }
+
+    [Fact]
+    public async Task InvalidContentRange_NeverAppendsWrongBytes()
+    {
+        var (_, id, content) = await SeedIncomingFile();
+        Directory.CreateDirectory(_h.Options.DownloadDir);
+        var part = Path.Combine(_h.Options.DownloadDir, id + ".part");
+        await File.WriteAllBytesAsync(part, content[..312]);
+        _h.Server.InvalidRange = true;
+        var result = await _h.Download.DownloadAsync(id, _ct);
+        Assert.Equal(DownloadService.DownloadStep.Failed, result.Step);
+        Assert.False(File.Exists(part));
+        Assert.Null(_h.Files.Get(id)!.CachePath);
+    }
+
+    [Fact]
+    public async Task LargeAttachment_ResumesBothDirectionsAndCleansUpAllParts()
+    {
+        var payload = new byte[Limits.ChunkSize + 13579];
+        new Random(13).NextBytes(payload);
+        var source = _h.MakeTempFile("演示.bin", payload);
+        var job = await _h.Send.EnqueueFilesAsync([source]);
+        var messageId = job.MessageId!;
+        var id = Assert.Single(_h.Files.GetByMessage(messageId)).FileId;
+        var prefix = $"/MiniDrop/files/{id}.part";
+        var item = $"/MiniDrop/items/{UlidClock.MonthOf(messageId)}/{messageId}.json";
+        _h.Server.FailNext("PUT", 503, 1, prefix + "1");
+        await _h.Pump.DrainAsync(_ct);
+        Assert.False(_h.Server.Exists(item));
+        Assert.Equal(Limits.ChunkSize, _h.Files.Get(id)!.UploadedBytes);
+        Assert.Equal(Limits.ChunkSize, _h.Jobs.Get(messageId)!.BytesDone);
+        _h.Jobs.SetState(messageId, JobState.Queued, 0, null);
+        await _h.Pump.DrainAsync(_ct);
+        Assert.Null(_h.Jobs.Get(messageId));
+        Assert.Equal(1, _h.Server.CountRequests("PUT " + prefix + "0"));
+        Assert.Equal(2, _h.Server.CountRequests("PUT " + prefix + "1"));
+        Assert.True(_h.Server.GetFile(prefix + "0")!.AsSpan().SequenceEqual(payload.AsSpan(0, Limits.ChunkSize)));
+        Assert.Equal(payload[Limits.ChunkSize..], _h.Server.GetFile(prefix + "1"));
+        var parsed = MessageJson.Parse(_h.Server.GetFile(item)!, messageId);
+        Assert.True(parsed.Ok, parsed.Reason);
+        var remote = Assert.Single(parsed.Message!.Files);
+        Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(payload)), remote.Sha256);
+        _h.Sync.DeleteLocalMessage(messageId);
+        _h.Sync.InsertIncomingAsync(parsed.Message);
+        Assert.Equal(Limits.ChunkSize, _h.Files.Get(id)!.ChunkSize);
+        _h.Server.FailNext("GET", 503, 1, prefix + "1");
+        Assert.Equal(DownloadService.DownloadStep.Failed, (await _h.Download.DownloadAsync(id, _ct)).Step);
+        Assert.Equal(DownloadService.DownloadStep.Completed, (await _h.Download.DownloadAsync(id, _ct)).Step);
+        Assert.Equal(1, _h.Server.CountRequests("GET " + prefix + "0"));
+        Assert.Equal(2, _h.Server.CountRequests("GET " + prefix + "1"));
+        var recovered = await File.ReadAllBytesAsync(_h.Files.Get(id)!.CachePath!);
+        Assert.True(payload.AsSpan().SequenceEqual(recovered));
+        Assert.True((await _h.Delete.DeleteAsync(messageId, _ct)).Ok);
+        Assert.False(_h.Server.Exists(prefix + "0"));
+        Assert.False(_h.Server.Exists(prefix + "1"));
+        Assert.True(File.Exists(source));
     }
 
     [Fact]

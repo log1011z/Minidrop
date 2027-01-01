@@ -132,8 +132,18 @@ public sealed class SingleInstance : IDisposable
 
 /// <summary>发送到 MiniDrop 右键菜单（SendTo.lnk）创建与恢复。</summary>
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-public static class SendToShortcut
+public static class ShellShortcuts
 {
+    public const string BackgroundArgument = "--background";
+    public static string StartupPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.Startup, Environment.SpecialFolderOption.DoNotVerify), "MiniDrop.lnk");
+
+    public static void SetStartup(string path, bool enabled)
+    {
+        if (enabled) Create(path, BackgroundArgument, "登录后在托盘运行 MiniDrop");
+        else File.Delete(path);
+    }
+
     private static string LinkPath() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "Microsoft", "Windows", "SendTo", "MiniDrop.lnk");
@@ -143,7 +153,8 @@ public static class SendToShortcut
         try
         {
             // Refresh the executable target after moving or updating the app.
-            Create();
+            Create(LinkPath(), "", "把文件发送到 MiniDrop");
+            if (File.Exists(StartupPath)) SetStartup(StartupPath, true);
         }
         catch
         {
@@ -151,16 +162,17 @@ public static class SendToShortcut
         }
     }
 
-    public static void Create()
+    private static void Create(string path, string arguments, string description)
     {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var shellType = Type.GetTypeFromProgID("WScript.Shell")
             ?? throw new InvalidOperationException("WScript.Shell 不可用");
         dynamic shell = Activator.CreateInstance(shellType)!;
-        dynamic shortcut = shell.CreateShortcut(LinkPath());
+        dynamic shortcut = shell.CreateShortcut(path);
         shortcut.TargetPath = Environment.ProcessPath ?? "";
-        shortcut.Arguments = "";
+        shortcut.Arguments = arguments;
         shortcut.WorkingDirectory = Path.GetDirectoryName(Environment.ProcessPath) ?? "";
-        shortcut.Description = "把文件发送到 MiniDrop";
+        shortcut.Description = description;
         shortcut.Save();
     }
 }

@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 版本 | v1.1 |
+| 版本 | v1.3 |
 | 日期 | 2026-09-05 |
 | 状态 | 设计冻结，可进入 M0 验证与实现 |
 | 客户端 | Windows、Android |
@@ -164,7 +164,7 @@ Windows                                      Android
 
 | 字段 | 规则 |
 |---|---|
-| `version` | 整数，v1 恒为 1 |
+| `version` | 无分块时为 1，含分块附件时为 2 |
 | `id` | 26 字符大写 Crockford Base32 ULID，必须等于文件名 |
 | `device_id` | UUID v4，安装时生成并持久保存 |
 | `device_name` | 1–32 个 Unicode 字符，trim 后非空 |
@@ -175,7 +175,8 @@ Windows                                      Android
 | `files[].name` | 展示名，UTF-8 最大 200 字节，不含 `/`、`\` 和控制字符 |
 | `files[].size` | 0 到配置的单文件上限，单位字节 |
 | `files[].mime` | 可空；非空时最大 127 个 ASCII 字符 |
-| `files[].sha256` | 64 位小写十六进制 |
+| `files[].sha256` | 完整文件摘要，64 位小写十六进制 |
+| `files[].chunk_size` | v2 分块附件为 8388608，其他附件省略 |
 
 有效消息必须至少有一段 trim 后非空的文字，或至少一个文件。JSON 响应体上限为 2 MiB，超出后停止读取并拒绝。未知字段忽略。
 
@@ -200,7 +201,7 @@ Windows                                      Android
 |---|---|---|
 | `MKCOL` | 根目录、一级目录、月份目录 | 初始化 |
 | `PROPFIND Depth:1` | 某个月的 `items` 或 `tombstones` | 手动刷新、历史加载、维护 |
-| `PUT` | `files/<uuid>` | 上传文件，覆盖重试 |
+| `PUT` | `files/<uuid>` 或 `files/<uuid>.part<n>` | 上传文件或分块，覆盖重试 |
 | `PUT` | `items/YYYY-MM/<ulid>.json` | 发布消息 commit |
 | `PUT` | `tombstones/YYYY-MM/<ulid>.json` | 删除 commit |
 | `GET` | 已知消息或文件路径 | 拉元数据、按需下载 |
@@ -267,10 +268,16 @@ CREATE TABLE IF NOT EXISTS files (
   source_path  TEXT,
   source_modified_at INTEGER,             -- outgoing 入队时的 mtime；incoming 为 NULL
   cache_path   TEXT,
+  cache_modified_at INTEGER,             -- 下载时的本机修改时间
+  version_root TEXT,                     -- 初版附件 ID，初版本身为 NULL
+  version_number INTEGER NOT NULL DEFAULT 1,
+  chunk_size INTEGER NOT NULL DEFAULT 0,
+  uploaded_bytes INTEGER NOT NULL DEFAULT 0,
   state        TEXT NOT NULL,
   UNIQUE(message_id, idx)
 );
 CREATE INDEX IF NOT EXISTS idx_files_message ON files(message_id, idx);
+CREATE INDEX IF NOT EXISTS idx_files_version_root ON files(version_root);
 
 CREATE TABLE IF NOT EXISTS upload_jobs (
   message_id       TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -407,10 +414,10 @@ while 有执行资格的 job:
 
 ### 5.3 文件上传
 
-- 远端路径固定为 `/files/<uuid>`。
+- 超过 8 MiB 的新附件逐块写入 `/files/<uuid>.part<n>`，序号从 0 开始。普通文件写入 `/files/<uuid>`。
 - 读取源文件时同时计算 SHA-256 和写入 HTTP 请求流，避免二次读盘。
 - Windows 在上传前后核对源文件的 size 和 `source_modified_at`；期间变化则不发布 JSON，并转为 `SOURCE_CHANGED`。Android staging 文件由应用独占，仍在打开前核对 size。
-- 上传途中失败时丢弃部分哈希；下次从头 PUT 并重算。
+- 分块上传成功后保存 `uploaded_bytes`。重试时在本地重算前缀摘要，从首个未成功的块继续 PUT。普通文件整个重传。
 - 每个文件成功后持久化 SHA-256 和 `uploaded`。
 - 进度入库节流为每 250 ms 或每 1 MiB 一次，满足任一条件即可。
 - 所有文件 uploaded 后才序列化 JSON。
@@ -565,7 +572,7 @@ GET 本地不存在且未 quarantine 的项
 | 当月 5 条、需跨到上月 | 4×PROPFIND + 缺失 JSON GET |
 | 当月新增 3 条 | 2×PROPFIND + 3×GET |
 | 加载更早 20 条，同月 | 2×PROPFIND + 至多 20×GET |
-| 文件下载 | 1×GET 文件对象 |
+| 文件下载 | 每个尚未完成的对象 1×GET |
 
 若某月超过服务端单页上限，PROPFIND 次数按页增加。目录按月的主要收益是日常不触碰老月份，而不是假设每个月永远只有一页。
 若扫描月份存在尚未完成的墓碑删除，还会增加对应的 item GET 和 DELETE；没有残留删除时不会产生这些请求。
@@ -585,7 +592,7 @@ PUT tombstone                         ← 删除 commit
         ↓ 成功
 本地 Timeline 立即隐藏并删除数据库行
         ↓
-DELETE 每个 /files/<uuid>
+DELETE 每个附件的完整对象或全部分块
         ↓ 全部成功或 404
 DELETE /items/YYYY-MM/<ulid>.json     ← 必须最后
 ```
@@ -623,16 +630,16 @@ DELETE /items/YYYY-MM/<ulid>.json     ← 必须最后
 
 ```text
 用户点击下载
-  → GET /files/<uuid>
-  → 写 <cache>/<uuid>.part，同时计算 SHA-256
+  → 跳过已接收的块，按当前对象内的偏移 GET 文件或分块
+  → 验证 Range 响应并继续写入本地 .part
   → 校验 size 和 sha256
-  → 原子改名为 <cache>/<uuid>_<display-extension>
+  → 重命名或保存到指定下载目录
   → 更新 state=cached、cache_path
 ```
 
 缓存名只为本机打开体验使用，可由各平台安全生成，不属于跨端协议。展示名始终来自数据库 `name`。
 
-- 取消或失败时删除 `.part`。
+- 暂停或网络中断时保留非空 `.part`，再次下载从断点继续。若服务器忽略 Range，则重写当前对象。
 - hash/size 不一致时删除文件并设为 failed。
 - cached 但路径不存在时自动回到 remote。
 - V1 不自动下载，不在普通刷新中发送 HEAD/GET 文件请求。
@@ -688,7 +695,8 @@ MiniDrop.Tests         协议夹具与状态测试
 
 - `Ctrl+Shift+D` 显示/隐藏，显示后焦点进入输入框。
 - 托盘左键打开；右键包含打开、刷新、设置、退出。
-- 关闭按钮和 Esc 隐藏到托盘。
+- 关闭按钮和 Esc 静默隐藏到托盘。可选择登录后自动在托盘启动。
+- 两端可选择使用系统代理访问 WebDAV。局域网直传独立于同步协议，用户手动开启后在所选网卡提供临时网页，只发布本次选择的文件。
 - 打开只读本地数据库，不自动刷新。
 - 列表使用虚拟化；窗口初次打开加载本地最近 200 条，向上滚动继续读本地页。
 - 远端“加载更早”按钮只在本地历史顶部显示。

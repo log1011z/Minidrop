@@ -13,6 +13,29 @@ import android.provider.DocumentsContract
  */
 object SafeDownloads {
 
+    /** 校验完成后才写入用户选择的文件夹，失败时仍可利用私有目录中的断点。 */
+    fun saveFile(context: Context, tree: Uri, source: java.io.File, name: String, mime: String?): Uri {
+        cleanupStaleParts(context, tree)
+        val type = mime?.takeIf { it != "application/octet-stream" }
+            ?: com.minidrop.app.core.MimeTypes.fromName(name) ?: "application/octet-stream"
+        val temp = createDocument(context, tree, "$name.minidrop-part", type) ?: throw java.io.IOException()
+        try {
+            val output = context.contentResolver.openOutputStream(temp, "w") ?: throw java.io.IOException()
+            output.use { sink -> source.inputStream().use { it.copyTo(sink) } }
+            return renameDocument(context, temp, name)
+        } catch (e: Exception) {
+            delete(context, temp)
+            throw e
+        }
+    }
+
+    fun lastModified(context: Context, uri: Uri): Long? = try {
+        context.contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)?.use {
+            val column = it.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            if (column >= 0 && it.moveToFirst() && !it.isNull(column)) it.getLong(column).takeIf { time -> time > 0 } else null
+        }
+    } catch (_: Exception) { null }
+
     fun isPersisted(context: Context, treeUri: String?): Boolean {
         if (treeUri.isNullOrBlank()) return false
         return try {
